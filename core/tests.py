@@ -280,12 +280,14 @@ class PointOfSaleCartTests(TestCase):
         payload = {"action": "checkout", "idempotency_key": token, "cash_amount": "20000", "qris_amount": "5000", "qris_confirmed": "yes"}
         self.assertRedirects(self.client.post("/kasir/", payload), "/kasir/")
         self.assertRedirects(self.client.post("/kasir/", payload), "/kasir/")
+        self.assertEqual(Sale.objects.count(), 1)
         sale = Sale.objects.get()
         self.assertEqual(sale.total, Decimal("25000.00"))
         self.assertEqual(sale.change, Decimal("0.00"))
         self.assertEqual(sale.items.get().selling_price_snapshot, Decimal("12500.00"))
         self.assertEqual(sale.items.get().average_cost_snapshot, Decimal("0.00"))
         self.assertEqual(sale.payments.count(), 2)
+        self.assertEqual(sale.items.count(), 1)
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 1)
 
@@ -308,6 +310,32 @@ class PointOfSaleCartTests(TestCase):
         self.assertContains(response, "Masukkan nominal yang valid")
         self.assertEqual(Sale.objects.count(), 0)
 
+    def test_pembayaran_kurang_ditolak_tanpa_mengurangi_stok(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "12499", "qris_amount": "0"})
+        self.assertContains(response, "Pembayaran kurang dari total transaksi")
+        self.assertEqual(Sale.objects.count(), 0)
+        self.assertEqual(Payment.objects.count(), 0)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 3)
+
+    def test_stok_yang_berubah_sebelum_checkout_membuat_transaksi_ditolak(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 2})
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OUTBOUND,
+            quantity=-2, reason="Stok terpakai di transaksi bersamaan", user=self.cashier)
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "25000", "qris_amount": "0"})
+        self.assertContains(response, "Stok Teh Botol tidak mencukupi")
+        self.assertEqual(Sale.objects.count(), 0)
+        self.assertEqual(SaleItem.objects.count(), 0)
+        self.assertEqual(Payment.objects.count(), 0)
+        self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.SALE).count(), 0)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 1)
+
     def test_qris_tanpa_konfirmasi_dan_stok_gagal_membatalkan_semua(self):
         self.open_register()
         self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
@@ -315,7 +343,11 @@ class PointOfSaleCartTests(TestCase):
         response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(token), "cash_amount": "0", "qris_amount": "12500"})
         self.assertContains(response, "Konfirmasi penerimaan QRIS")
         self.assertEqual(Sale.objects.count(), 0)
-        with patch("core.services.apply_stock_movement", side_effect=RuntimeError("gagal setelah simpan item")):
+        def gagal_setelah_stok_diubah(**kwargs):
+            apply_stock_movement(**kwargs)
+            raise RuntimeError("gagal setelah stok dan pergerakannya tersimpan")
+
+        with patch("core.services.apply_stock_movement", side_effect=gagal_setelah_stok_diubah):
             with self.assertRaises(RuntimeError):
                 create_sale(cart={str(self.product.pk): 1}, cash_session_id=CashSession.objects.get().pk,
                     cashier=self.cashier, cash_amount=Decimal("12500"), qris_amount=Decimal("0"),
@@ -323,6 +355,7 @@ class PointOfSaleCartTests(TestCase):
         self.assertEqual(Sale.objects.count(), 0)
         self.assertEqual(SaleItem.objects.count(), 0)
         self.assertEqual(Payment.objects.count(), 0)
+        self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.SALE).count(), 0)
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 3)
 
