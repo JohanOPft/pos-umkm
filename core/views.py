@@ -1,12 +1,14 @@
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
 from decimal import Decimal
+import secrets
 from django.shortcuts import get_object_or_404, redirect, render
 from django import forms
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 
 from core.audit import log_activity
+from core.barcodes import code39_svg
 from core.models import ActivityLog, Category, PriceHistory, Product
 from core.permissions import owner_required
 
@@ -73,6 +75,17 @@ class ProductForm(forms.ModelForm):
                 raise forms.ValidationError("Barcode sudah digunakan.")
             return barcode
         return None
+
+    def save(self, commit=True):
+        product = super().save(commit=False)
+        if "barcode" in self.changed_data:
+            product.barcode_source = (
+                Product.BarcodeSource.MANUFACTURER if product.barcode else ""
+            )
+        if commit:
+            product.save()
+            self.save_m2m()
+        return product
 
 
 @login_required
@@ -262,3 +275,50 @@ def product_price_history(request, pk):
     product = get_object_or_404(Product, pk=pk)
     history = product.price_histories.select_related("user").all()
     return render(request, "core/product_price_history.html", {"product": product, "price_history": history})
+
+
+@owner_required
+def product_barcode_label(request, pk):
+    error = ""
+    if request.method == "POST":
+        with transaction.atomic():
+            product = get_object_or_404(Product.objects.select_for_update(), pk=pk)
+            if product.barcode:
+                error = "Produk sudah memiliki barcode. Barcode yang ada tidak diubah."
+            else:
+                for _ in range(10):
+                    barcode = f"INT{secrets.token_hex(6).upper()}"
+                    if Product.objects.filter(barcode=barcode).exists():
+                        continue
+                    try:
+                        with transaction.atomic():
+                            product.barcode = barcode
+                            product.barcode_source = Product.BarcodeSource.INTERNAL
+                            product.save(update_fields=("barcode", "barcode_source"))
+                            log_activity(
+                                user=request.user,
+                                activity="produk.barcode_internal.dibuat",
+                                object_type="produk",
+                                object_id=product.pk,
+                                changes={"barcode": {"baru": barcode}, "jenis": "internal"},
+                            )
+                    except IntegrityError:
+                        product.refresh_from_db(fields=("barcode",))
+                        if product.barcode:
+                            error = "Produk sudah memiliki barcode. Barcode yang ada tidak diubah."
+                            break
+                        continue
+                    break
+                else:
+                    error = "Barcode unik tidak berhasil dibuat. Silakan coba lagi."
+        product = get_object_or_404(Product, pk=pk)
+        if product.barcode and not error:
+            return redirect("product_barcode_label", pk=product.pk)
+
+    product = get_object_or_404(Product, pk=pk)
+    return render(request, "core/product_barcode_label.html", {
+        "product": product,
+        "barcode_svg": code39_svg(product.barcode) if product.barcode else "",
+        "is_internal_barcode": product.barcode_source == Product.BarcodeSource.INTERNAL,
+        "error": error,
+    })

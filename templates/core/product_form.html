@@ -4,13 +4,14 @@
 <div class="row justify-content-center"><div class="col-lg-8">
   <h1 class="h3 mb-4">{{ heading }}</h1>
   <div class="card shadow-sm"><div class="card-body">
-    <form method="post" novalidate>{% csrf_token %}
+    <form id="product-form" method="post" novalidate>{% csrf_token %}
       {% for error in form.non_field_errors %}<div class="alert alert-danger">{{ error }}</div>{% endfor %}
       <div class="row g-3">
         {% for field in form %}
         <div class="col-md-6">
           <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
           {{ field }}
+          {% if field.name == "barcode" %}<div class="form-text">Pindai barcode pabrikan dengan scanner USB atau ketik kodenya. Tekan Enter untuk mengakhiri pemindaian; form tidak akan tersimpan otomatis.</div>{% endif %}
           {% for error in field.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
         </div>
         {% endfor %}
@@ -20,4 +21,12 @@
     </form>
   </div></div>
 </div></div>
+<script>
+  document.getElementById("product-form").addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && event.target.id === "id_barcode") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+</script>
 {% endblock %}

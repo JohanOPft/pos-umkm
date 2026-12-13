@@ -122,9 +122,14 @@ class Category(models.Model):
 
 
 class Product(models.Model):
+    class BarcodeSource(models.TextChoices):
+        MANUFACTURER = "manufacturer", "Pabrikan"
+        INTERNAL = "internal", "Internal toko"
+
     sku = models.CharField("SKU", max_length=64, unique=True)
     sku_key = models.CharField(max_length=192, unique=True, editable=False)
     barcode = models.CharField("Barcode", max_length=100, unique=True, null=True, blank=True)
+    barcode_source = models.CharField(max_length=12, choices=BarcodeSource.choices, blank=True, default="", editable=False)
     name = models.CharField("Nama produk", max_length=150)
     category = models.ForeignKey(Category, verbose_name="Kategori", on_delete=models.PROTECT,
                                  related_name="products")
@@ -152,6 +157,10 @@ class Product(models.Model):
         self.sku = self.sku.strip()
         self.sku_key = self.sku.casefold()
         self.barcode = self.barcode.strip() or None if self.barcode is not None else None
+        if not self.barcode:
+            self.barcode_source = ""
+        elif not self.barcode_source:
+            self.barcode_source = self.BarcodeSource.MANUFACTURER
         super().save(*args, **kwargs)
 
 

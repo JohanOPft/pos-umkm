@@ -18,6 +18,7 @@
       <td class="text-end">{{ product.stock }}<div class="small text-secondary">HPP Rp{{ product.average_cost|floatformat:2 }}</div></td>
       <td>{% if product.is_archived %}<span class="badge text-bg-secondary">Diarsipkan</span>{% else %}<span class="badge text-bg-success">Aktif</span>{% endif %}</td>
       <td class="text-end text-nowrap">
+        {% if product.barcode %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'product_barcode_label' product.pk %}">Cetak label</a>{% else %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'product_barcode_label' product.pk %}">Buat barcode internal</a>{% endif %}
         <a class="btn btn-sm btn-outline-dark" href="{% url 'product_price_history' product.pk %}">Riwayat harga</a>
         <a class="btn btn-sm btn-outline-primary" href="{% url 'product_edit' product.pk %}">Ubah</a>
         {% if product.is_archived %}

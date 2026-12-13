@@ -10,7 +10,7 @@
 - [x] 2.1 Kategori (FR-PR-03)
 - [x] 2.2 CRUD dan arsip produk (FR-PR-01, 02, 04, 08; AC-01)
 - [x] 2.3 Riwayat harga (FR-PR-09; K-09)
-- [ ] 2.4 Barcode pabrikan dan internal (FR-PR-05, 06)
+- [x] 2.4 Barcode pabrikan dan internal (FR-PR-05, 06)
 
 ## Fase 3: Stok (terapkan K-01, K-02, K-04)
 - [ ] 3.1 Layanan pergerakan stok (FR-ST-06, 07)

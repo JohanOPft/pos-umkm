@@ -5,6 +5,7 @@ from unittest.mock import patch
 from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
+from core.barcodes import code39_svg
 from core.models import ActivityLog, Category, PriceHistory, Product
 
 User = get_user_model()
@@ -357,6 +358,95 @@ class PriceHistoryTests(TestCase):
         self.assertEqual(self.client.post(f"/pemilik/produk/{product.pk}/aktifkan/").status_code, 403)
         product.refresh_from_db()
         self.assertFalse(product.is_archived)
+
+
+class ProductBarcodeTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-barcode", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Kategori Barcode")
+        self.client.force_login(self.owner)
+
+    def make_product(self, sku, barcode=None):
+        return Product.objects.create(
+            sku=sku, barcode=barcode, name=f"Produk {sku}", category=self.category,
+        )
+
+    def test_form_mendukung_input_scanner_dan_enter_barcode_mencegah_submit(self):
+        response = self.client.get("/pemilik/produk/tambah/")
+        self.assertContains(response, "event.key === \"Enter\"")
+        self.assertContains(response, "event.target.id === \"id_barcode\"")
+        self.assertContains(response, "event.preventDefault()")
+
+        response = self.client.post("/pemilik/produk/tambah/", {
+            "sku": "SCAN-01", "barcode": "4006381333931", "name": "Produk Pindai",
+            "category": self.category.pk, "unit": "pcs", "purchase_price": "10.00",
+            "selling_price": "20.00", "minimum_stock": "0",
+        })
+        self.assertRedirects(response, "/pemilik/produk/")
+        product = Product.objects.get(sku="SCAN-01")
+        self.assertEqual(product.barcode, "4006381333931")
+        self.assertEqual(product.barcode_source, Product.BarcodeSource.MANUFACTURER)
+
+    def test_buat_barcode_internal_unik_dicatat_dan_label_dapat_dicetak(self):
+        product = self.make_product("INT-01")
+        url = f"/pemilik/produk/{product.pk}/barcode/"
+        self.assertContains(self.client.get(url), "Buat barcode internal")
+
+        response = self.client.post(url)
+        self.assertRedirects(response, url)
+        product.refresh_from_db()
+        self.assertRegex(product.barcode, r"^INT[A-F0-9]{12}$")
+        self.assertEqual(product.barcode_source, Product.BarcodeSource.INTERNAL)
+        entry = ActivityLog.objects.get(activity="produk.barcode_internal.dibuat")
+        self.assertEqual(entry.user, self.owner)
+        self.assertEqual(entry.object_id, str(product.pk))
+        self.assertEqual(entry.changes["barcode"]["baru"], product.barcode)
+        self.assertEqual(entry.changes["jenis"], "internal")
+
+        response = self.client.get(url)
+        self.assertContains(response, "Barcode internal toko · bukan GS1")
+        self.assertContains(response, "Cetak label")
+        self.assertContains(response, "<svg")
+
+    def test_barcode_yang_sudah_ada_tidak_ditindih(self):
+        product = self.make_product("MFG-01", barcode="8901234567890")
+        response = self.client.post(f"/pemilik/produk/{product.pk}/barcode/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Barcode yang ada tidak diubah.")
+        product.refresh_from_db()
+        self.assertEqual(product.barcode, "8901234567890")
+        self.assertEqual(product.barcode_source, Product.BarcodeSource.MANUFACTURER)
+        self.assertFalse(ActivityLog.objects.filter(activity="produk.barcode_internal.dibuat").exists())
+
+    def test_generator_memastikan_barcode_unik_saat_terjadi_kolisi(self):
+        first = self.make_product("UNIQ-1")
+        second = self.make_product("UNIQ-2")
+        with patch("core.views.secrets.token_hex", side_effect=["a" * 12, "a" * 12, "b" * 12]):
+            self.client.post(f"/pemilik/produk/{first.pk}/barcode/")
+            self.client.post(f"/pemilik/produk/{second.pk}/barcode/")
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertNotEqual(first.barcode, second.barcode)
+        self.assertEqual(first.barcode, "INT" + "A" * 12)
+        self.assertEqual(second.barcode, "INT" + "B" * 12)
+
+    def test_hanya_pemilik_dapat_membuat_barcode_internal(self):
+        cashier = User.objects.create_user(
+            username="kasir-barcode", password="Pass-kasir-123!", role=User.Role.CASHIER
+        )
+        product = self.make_product("OWNER-ONLY")
+        self.client.force_login(cashier)
+        url = f"/pemilik/produk/{product.pk}/barcode/"
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        product.refresh_from_db()
+        self.assertIsNone(product.barcode)
+
+    def test_code39_svg_menghasilkan_barcode_untuk_kode_internal(self):
+        svg = code39_svg("INT012345ABCDEF")
+        self.assertTrue(svg.startswith("<svg"))
+        self.assertIn("<rect", svg)
+        self.assertEqual(code39_svg("kode?tidak-valid"), "")
 
 
 @override_settings(ROOT_URLCONF="core.tests_urls")

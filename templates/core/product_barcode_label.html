@@ -1,0 +1,34 @@
+{% extends "core/layout.html" %}
+{% block title %}Barcode produk | POS UMKM{% endblock %}
+{% block content %}
+<style>
+  .barcode-label { width: min(100%, 82mm); margin: 0 auto; padding: 6mm; border: 1px solid #dee2e6; text-align: center; }
+  .barcode-label svg { display: block; width: 100%; height: auto; margin: 4mm auto; }
+  @media print {
+    .navbar, .no-print, footer { display: none !important; }
+    main.container { width: 100%; max-width: none; padding: 0 !important; margin: 0; }
+    .barcode-label { width: 70mm; border: 0; margin: 0; padding: 0; }
+    body { background: #fff !important; }
+  }
+</style>
+<div class="d-flex justify-content-between align-items-center mb-4 no-print">
+  <div><h1 class="h3 mb-1">Barcode produk</h1><p class="text-secondary mb-0">{{ product.name }} · SKU {{ product.sku }}</p></div>
+  <a class="btn btn-outline-secondary" href="{% url 'product_list' %}">Kembali ke produk</a>
+</div>
+{% if error %}<div class="alert alert-warning no-print" role="alert">{{ error }}</div>{% endif %}
+{% if product.barcode %}
+<section class="barcode-label" id="barcode-label">
+  <div class="fw-semibold">{{ product.name }}</div>
+  <div class="small">SKU {{ product.sku }}</div>
+  {% if is_internal_barcode %}<div class="small text-secondary">Barcode internal toko · bukan GS1</div>{% endif %}
+  {% if barcode_svg %}{{ barcode_svg|safe }}{% else %}<div class="border rounded p-3 my-3">Barcode tidak didukung untuk gambar label ini.</div>{% endif %}
+  <div class="font-monospace">{{ product.barcode }}</div>
+</section>
+<div class="text-center mt-4 no-print"><button class="btn btn-primary" type="button" onclick="window.print()">Cetak label</button></div>
+{% else %}
+<div class="card shadow-sm mx-auto" style="max-width: 38rem"><div class="card-body">
+  <p>Produk ini belum memiliki barcode. Buat kode internal POS yang unik untuk produk ini, lalu cetak labelnya. Kode internal ini bukan kode GS1.</p>
+  <form method="post">{% csrf_token %}<button class="btn btn-primary" type="submit">Buat barcode internal</button></form>
+</div></div>
+{% endif %}
+{% endblock %}
