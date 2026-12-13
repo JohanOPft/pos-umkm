@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from decimal import Decimal
+import uuid
 from django.db import IntegrityError, transaction
 from unittest.mock import patch
 from django.test import Client, SimpleTestCase, TestCase, override_settings
@@ -556,6 +557,142 @@ class StockMovementServiceTests(TestCase):
         with self.assertRaises(ValidationError):
             StockMovement.objects.filter(pk=movement.pk).delete()
         self.assertTrue(StockMovement.objects.filter(pk=movement.pk, reason="Alasan pengujian").exists())
+
+
+class StockInTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-stok-masuk", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Kategori Penerimaan")
+        self.product = Product.objects.create(
+            sku="IN-001", name="Produk Penerimaan", category=self.category,
+            purchase_price=Decimal("100.00"), selling_price=Decimal("200.00"),
+        )
+        self.client.force_login(self.owner)
+
+    def payload(self, **overrides):
+        values = {
+            "product": str(self.product.pk),
+            "quantity": "4",
+            "unit_purchase_price": "120.25",
+            "movement_date": "2026-12-10",
+            "description": "Pembelian pemasok A",
+            "idempotency_key": str(uuid.uuid4()),
+        }
+        values.update(overrides)
+        return values
+
+    def test_form_stok_masuk_menyimpan_movement_hpp_harga_dan_log(self):
+        response = self.client.get("/stok/masuk/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Harga beli per unit")
+        self.assertContains(response, "100.00")
+
+        response = self.client.post("/stok/masuk/", self.payload())
+        self.assertRedirects(response, "/stok/masuk/")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 4)
+        self.assertEqual(self.product.purchase_price, Decimal("120.25"))
+        self.assertEqual(self.product.average_cost, Decimal("120.25"))
+
+        movement = StockMovement.objects.get(product=self.product)
+        self.assertEqual(movement.movement_type, StockMovement.MovementType.INBOUND)
+        self.assertEqual(movement.quantity, 4)
+        self.assertEqual(movement.stock_before, 0)
+        self.assertEqual(movement.stock_after, 4)
+        self.assertEqual(movement.movement_date.isoformat(), "2026-12-10")
+        self.assertEqual(movement.reason, "Pembelian pemasok A")
+        self.assertEqual(movement.user, self.owner)
+        history = PriceHistory.objects.get(product=self.product, price_kind=PriceHistory.PriceKind.PURCHASE)
+        self.assertEqual(history.old_price, Decimal("100.00"))
+        self.assertEqual(history.new_price, Decimal("120.25"))
+        self.assertEqual(ActivityLog.objects.get(activity="stok.masuk.dicatat").user, self.owner)
+
+    def test_hpp_menggunakan_rata_rata_tertimbang_dan_harga_tetap_tidak_membuat_riwayat(self):
+        self.client.post("/stok/masuk/", self.payload())
+        self.client.post("/stok/masuk/", self.payload(
+            quantity="2", unit_purchase_price="120.25", idempotency_key=str(uuid.uuid4()),
+        ))
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 6)
+        self.assertEqual(self.product.average_cost, Decimal("120.25"))
+        self.assertEqual(PriceHistory.objects.filter(
+            product=self.product, price_kind=PriceHistory.PriceKind.PURCHASE,
+        ).count(), 1)
+
+        response = self.client.post("/stok/masuk/", self.payload(
+            quantity="3", unit_purchase_price="130.25", idempotency_key=str(uuid.uuid4()),
+        ))
+        self.assertEqual(response.status_code, 302)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 9)
+        self.assertEqual(self.product.average_cost, Decimal("123.58"))
+        history = PriceHistory.objects.filter(
+            product=self.product, price_kind=PriceHistory.PriceKind.PURCHASE,
+        ).order_by("-pk").first()
+        self.assertEqual(history.old_price, Decimal("120.25"))
+        self.assertEqual(history.new_price, Decimal("130.25"))
+
+    def test_hpp_tie_dibulatkan_naik_ke_dua_desimal(self):
+        first = self.payload(quantity="1", unit_purchase_price="1.00")
+        self.client.post("/stok/masuk/", first)
+        second = self.payload(quantity="1", unit_purchase_price="1.01", idempotency_key=str(uuid.uuid4()))
+        self.client.post("/stok/masuk/", second)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.average_cost, Decimal("1.01"))
+
+    def test_pengiriman_form_ulang_dengan_kunci_yang_sama_tidak_menambah_stok(self):
+        payload = self.payload()
+        self.client.post("/stok/masuk/", payload)
+        response = self.client.post("/stok/masuk/", payload, follow=True)
+        self.assertContains(response, "sudah diproses")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 4)
+        self.assertEqual(StockMovement.objects.filter(product=self.product).count(), 1)
+        self.assertEqual(ActivityLog.objects.filter(activity="stok.masuk.dicatat").count(), 1)
+
+    def test_harga_beli_wajib_dan_jumlah_bilangan_bulat_positif(self):
+        response = self.client.post("/stok/masuk/", self.payload(unit_purchase_price=""))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].has_error("unit_purchase_price"))
+        response = self.client.post("/stok/masuk/", self.payload(quantity="0"))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].has_error("quantity"))
+        response = self.client.post("/stok/masuk/", self.payload(quantity="1.5"))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].has_error("quantity"))
+        self.assertEqual(self.product.stock, 0)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_update_stok_hpp_harga_dan_riwayat_berlangsung_atomik(self):
+        with patch("core.views.PriceHistory.objects.create", side_effect=RuntimeError("gagal mencatat harga")):
+            with self.assertRaises(RuntimeError):
+                self.client.post("/stok/masuk/", self.payload())
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 0)
+        self.assertEqual(self.product.purchase_price, Decimal("100.00"))
+        self.assertEqual(self.product.average_cost, Decimal("0.00"))
+        self.assertFalse(StockMovement.objects.exists())
+        self.assertFalse(PriceHistory.objects.exists())
+        self.assertFalse(ActivityLog.objects.filter(activity="stok.masuk.dicatat").exists())
+
+    def test_hanya_pemilik_atau_kasir_yang_diizinkan_dapat_mencatat_stok_masuk(self):
+        response = self.client.get("/stok/masuk/")
+        self.assertContains(response, "100.00")
+
+        cashier = User.objects.create_user(
+            username="kasir-tanpa-izin", password="Pass-kasir-123!", role=User.Role.CASHIER
+        )
+        self.client.force_login(cashier)
+        self.assertEqual(self.client.get("/stok/masuk/").status_code, 403)
+        self.assertEqual(self.client.post("/stok/masuk/", self.payload()).status_code, 403)
+
+        cashier.can_receive_stock = True
+        cashier.save(update_fields=("can_receive_stock",))
+        self.client.force_login(cashier)
+        self.assertEqual(self.client.get("/stok/masuk/").status_code, 200)
+        response = self.client.post("/stok/masuk/", self.payload())
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(StockMovement.objects.get().user, cashier)
 
 
 @override_settings(ROOT_URLCONF="core.tests_urls")

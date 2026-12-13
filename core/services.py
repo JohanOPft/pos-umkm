@@ -1,7 +1,10 @@
 """Business services for inventory changes."""
 
+from datetime import date, datetime
+
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 
 from core.models import Product, StockMovement
 
@@ -15,7 +18,10 @@ class InsufficientStockError(StockMovementError):
 
 
 @transaction.atomic
-def apply_stock_movement(*, product_id, movement_type, quantity, reason, user, reference=""):
+def apply_stock_movement(
+    *, product_id, movement_type, quantity, reason, user, reference="",
+    movement_date=None, idempotency_key=None,
+):
     """Apply a signed integer stock delta and append its immutable movement record.
 
     Positive deltas increase stock; negative deltas decrease it. ``adjustment``
@@ -51,6 +57,11 @@ def apply_stock_movement(*, product_id, movement_type, quantity, reason, user, r
     reference = "" if reference is None else str(reference).strip()
     if len(reference) > 100:
         raise ValidationError({"reference": "Referensi maksimal 100 karakter."})
+    movement_date = movement_date or timezone.localdate()
+    if isinstance(movement_date, datetime):
+        movement_date = movement_date.date()
+    if not isinstance(movement_date, date):
+        raise ValidationError({"movement_date": "Tanggal pergerakan tidak valid."})
     if not getattr(user, "is_authenticated", False) or user.pk is None:
         raise ValidationError({"user": "Pengguna yang masuk wajib dicatat."})
 
@@ -66,6 +77,7 @@ def apply_stock_movement(*, product_id, movement_type, quantity, reason, user, r
     product.save(update_fields=("stock",), _stock_service=True)
     return StockMovement.objects.create(
         product=product,
+        movement_date=movement_date,
         movement_type=movement_type,
         quantity=quantity,
         stock_before=stock_before,
@@ -74,4 +86,5 @@ def apply_stock_movement(*, product_id, movement_type, quantity, reason, user, r
         reference=reference,
         user=user,
         actor_username=user.get_username(),
+        idempotency_key=idempotency_key,
     )

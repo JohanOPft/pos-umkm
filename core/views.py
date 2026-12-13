@@ -1,16 +1,22 @@
+from decimal import Decimal, ROUND_HALF_UP
+import secrets
+import uuid
+
+from django import forms
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
-from decimal import Decimal
-import secrets
+from django.core.exceptions import ValidationError
 from django.shortcuts import get_object_or_404, redirect, render
-from django import forms
 from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, Category, PriceHistory, Product
-from core.permissions import owner_required
+from core.models import ActivityLog, Category, PriceHistory, Product, StockMovement
+from core.permissions import owner_required, stock_in_required
+from core.services import InsufficientStockError, apply_stock_movement
 
 
 class CategoryForm(forms.ModelForm):
@@ -86,6 +92,35 @@ class ProductForm(forms.ModelForm):
             product.save()
             self.save_m2m()
         return product
+
+
+class StockInForm(forms.Form):
+    product = forms.ModelChoiceField(
+        label="Produk",
+        queryset=Product.objects.none(),
+        widget=forms.Select(attrs={"class": "form-select", "id": "stock-in-product"}),
+    )
+    quantity = forms.IntegerField(
+        label="Jumlah", min_value=1,
+        widget=forms.NumberInput(attrs={"class": "form-control", "min": "1", "step": "1"}),
+    )
+    unit_purchase_price = forms.DecimalField(
+        label="Harga beli per unit", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01", "id": "stock-in-price"}),
+    )
+    movement_date = forms.DateField(
+        label="Tanggal", initial=timezone.localdate,
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}),
+    )
+    description = forms.CharField(
+        label="Keterangan", required=False, max_length=255,
+        widget=forms.Textarea(attrs={"class": "form-control", "rows": 3}),
+    )
+    idempotency_key = forms.UUIDField(widget=forms.HiddenInput(), initial=uuid.uuid4)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["product"].queryset = Product.objects.filter(is_archived=False).order_by("name", "pk")
 
 
 @login_required
@@ -321,4 +356,95 @@ def product_barcode_label(request, pk):
         "barcode_svg": code39_svg(product.barcode) if product.barcode else "",
         "is_internal_barcode": product.barcode_source == Product.BarcodeSource.INTERNAL,
         "error": error,
+    })
+
+
+@stock_in_required
+def stock_in_create(request):
+    form = StockInForm(request.POST or None)
+    price_by_product = {
+        str(product.pk): str(product.purchase_price)
+        for product in Product.objects.filter(is_archived=False).only("pk", "purchase_price")
+    }
+    if request.method == "POST" and form.is_valid():
+        values = form.cleaned_data
+        submission_key = values["idempotency_key"]
+        try:
+            with transaction.atomic():
+                duplicate = StockMovement.objects.filter(idempotency_key=submission_key).first()
+                if duplicate:
+                    messages.info(request, "Permintaan stok masuk ini sudah diproses.")
+                    return redirect("stock_in_create")
+
+                product = Product.objects.select_for_update().get(pk=values["product"].pk)
+                old_stock = product.stock
+                old_average_cost = product.average_cost
+                old_purchase_price = product.purchase_price
+                quantity = values["quantity"]
+                unit_price = values["unit_purchase_price"]
+                movement = apply_stock_movement(
+                    product_id=product.pk,
+                    movement_type=StockMovement.MovementType.INBOUND,
+                    quantity=quantity,
+                    reason=values["description"].strip() or "Stok masuk",
+                    reference=f"stok-masuk:{submission_key}",
+                    movement_date=values["movement_date"],
+                    idempotency_key=submission_key,
+                    user=request.user,
+                )
+
+                weighted_value = (
+                    Decimal(old_stock) * old_average_cost + Decimal(quantity) * unit_price
+                )
+                new_average_cost = (weighted_value / Decimal(movement.stock_after)).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                product.refresh_from_db()
+                product.purchase_price = unit_price
+                product.average_cost = new_average_cost
+                product.save(update_fields=("purchase_price", "average_cost"))
+
+                if old_purchase_price != unit_price:
+                    PriceHistory.objects.create(
+                        product=product,
+                        price_kind=PriceHistory.PriceKind.PURCHASE,
+                        user=request.user,
+                        actor_username=request.user.get_username(),
+                        old_price=old_purchase_price,
+                        new_price=unit_price,
+                    )
+
+                log_activity(
+                    user=request.user,
+                    activity="stok.masuk.dicatat",
+                    object_type="produk",
+                    object_id=product.pk,
+                    changes={
+                        "sku": product.sku,
+                        "jumlah": quantity,
+                        "stok_sebelum": movement.stock_before,
+                        "stok_sesudah": movement.stock_after,
+                        "harga_beli_per_unit": str(unit_price),
+                        "hpp_rata_rata": str(new_average_cost),
+                        "tanggal": values["movement_date"].isoformat(),
+                        "referensi": movement.reference,
+                    },
+                )
+        except IntegrityError:
+            if StockMovement.objects.filter(idempotency_key=submission_key).exists():
+                messages.info(request, "Permintaan stok masuk ini sudah diproses.")
+                return redirect("stock_in_create")
+            raise
+        except (InsufficientStockError, ValidationError) as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(
+                request,
+                f"Stok {product.name} berhasil ditambah. Stok sekarang {movement.stock_after}.",
+            )
+            return redirect("stock_in_create")
+
+    return render(request, "core/stock_in_form.html", {
+        "form": form,
+        "price_by_product": price_by_product,
     })

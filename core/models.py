@@ -5,6 +5,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 from django.core.exceptions import ValidationError
 from django.conf import settings
+from django.utils import timezone
 
 
 class UserManager(BaseUserManager):
@@ -239,6 +240,7 @@ class StockMovement(models.Model):
         ADJUSTMENT = "adjustment", "Penyesuaian"
 
     created_at = models.DateTimeField("Waktu", auto_now_add=True, db_index=True)
+    movement_date = models.DateField("Tanggal pergerakan", default=timezone.localdate, db_index=True)
     product = models.ForeignKey(Product, verbose_name="Produk", on_delete=models.PROTECT,
                                 related_name="stock_movements")
     movement_type = models.CharField("Jenis pergerakan", max_length=12, choices=MovementType.choices)
@@ -253,6 +255,7 @@ class StockMovement(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name="Pengguna", on_delete=models.PROTECT,
                              related_name="stock_movements")
     actor_username = models.CharField("Nama pengguna", max_length=150)
+    idempotency_key = models.UUIDField(null=True, blank=True, unique=True, editable=False)
 
     objects = ImmutableStockMovementQuerySet.as_manager()
 
