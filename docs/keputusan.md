@@ -1,0 +1,14 @@
+# Keputusan tambahan (melengkapi SRS v1.7)
+Semua butir disetujui pemilik proyek.
+
+| No | Keputusan | Status |
+|---|---|---|
+| K-01 | Stok masuk wajib mengisi harga beli per unit; terisi otomatis dengan harga beli terakhir dan bisa diubah. | DIPUTUSKAN |
+| K-02 | Saat void, barang kembali ke stok dengan HPP snapshot transaksi, lalu HPP rata-rata dihitung ulang otomatis. | DIPUTUSKAN |
+| K-03 | Diskon produk dihitung dulu, lalu diskon transaksi. Satu produk hanya punya satu diskon aktif; diskon transaksi otomatis juga satu yang aktif. | DIPUTUSKAN |
+| K-04 | Nilai diskon dibulatkan ke rupiah terdekat (0,5 ke atas). HPP rata-rata disimpan 2 desimal. | DIPUTUSKAN |
+| K-05 | Transaksi menyimpan diskon transaksi otomatis di kolom tersendiri (diskonTransaksi), terpisah dari diskonKhusus. | DIPUTUSKAN |
+| K-06 | Void hanya boleh selama sesi kasir transaksi tersebut belum ditutup. Uang dikembalikan manual dan metode pengembaliannya dicatat. | DIPUTUSKAN |
+| K-07 | Transaksi tidak boleh dibuat tanpa sesi kasir terbuka. | DIPUTUSKAN |
+| K-08 | QRIS dikonfirmasi manual: kasir mengecek notifikasi di aplikasi toko, lalu menekan "Sudah diterima". | DIPUTUSKAN |
+| K-09 | Tambahkan tabel incomes (pemasukan) dan price_histories (riwayat harga). | DIPUTUSKAN |
