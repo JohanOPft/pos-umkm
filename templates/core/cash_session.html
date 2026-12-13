@@ -16,6 +16,7 @@
     <p class="text-secondary">Hitung seluruh uang tunai di laci. QRIS tidak dihitung.</p>
     {{ form.non_field_errors }}
     <div class="mb-3">{{ form.physical_cash.label_tag }}{{ form.physical_cash }}{{ form.physical_cash.errors }}</div>
+    <div class="form-text mb-3">Titik memisahkan ribuan: 20.000 dibaca Rp20.000. Gunakan koma untuk sen, misalnya 20.000,50.</div>
     <button class="btn btn-primary align-self-start" type="submit">Tutup kasir</button>
   </form>
 {% else %}
@@ -30,6 +31,7 @@
     {% csrf_token %}<h2 class="h5">Buka sesi</h2>
     {{ form.non_field_errors }}
     <div class="mb-3">{{ form.opening_balance.label_tag }}{{ form.opening_balance }}{{ form.opening_balance.errors }}</div>
+    <div class="form-text mb-3">Titik memisahkan ribuan: 20.000 dibaca Rp20.000. Gunakan koma untuk sen, misalnya 20.000,50.</div>
     <button class="btn btn-primary align-self-start" type="submit">Buka kasir</button>
   </form>
 {% endif %}

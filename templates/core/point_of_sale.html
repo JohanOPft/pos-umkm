@@ -65,6 +65,16 @@
     </form>
     {% if discount_breakdown.special_discount %}<form method="post" class="mt-2">{% csrf_token %}<input type="hidden" name="action" value="special_discount"><input type="hidden" name="amount" value="0"><button class="btn btn-sm btn-outline-secondary" type="submit">Hapus diskon khusus</button></form>{% endif %}
   </div>
+  <div class="card-body border-top">
+    <h2 class="h5">Pembayaran</h2>
+    <form method="post" class="row g-2 align-items-end" onsubmit="this.querySelector('button[type=submit]').disabled=true">
+      {% csrf_token %}<input type="hidden" name="action" value="checkout">{{ checkout_form.idempotency_key }}
+      <div class="col-md-4"><label class="form-label" for="{{ checkout_form.cash_amount.id_for_label }}">{{ checkout_form.cash_amount.label }} (Rp)</label>{{ checkout_form.cash_amount }}{{ checkout_form.cash_amount.errors }}</div>
+      <div class="col-md-4"><label class="form-label" for="{{ checkout_form.qris_amount.id_for_label }}">{{ checkout_form.qris_amount.label }} (Rp)</label>{{ checkout_form.qris_amount }}{{ checkout_form.qris_amount.errors }}</div>
+      <div class="col-md-4"><label class="form-check">{{ checkout_form.qris_confirmed }} Sudah diterima</label>{{ checkout_form.qris_confirmed.errors }}<button class="btn btn-success w-100" type="submit">Simpan transaksi</button></div>
+      <div class="col-12 form-text">Untuk QRIS, periksa notifikasi aplikasi toko lalu centang “Sudah diterima”. Kembalian hanya diberikan dari pembayaran tunai. Gunakan titik untuk pemisah ribuan (20.000 = Rp20.000) dan koma untuk sen (20.000,50).</div>
+    </form>
+  </div>
   {% else %}<div class="card-body text-secondary">Keranjang masih kosong. Cari atau pindai produk untuk mulai.</div>{% endif %}
 </section>
 <script>document.addEventListener("DOMContentLoaded", () => { const field = document.getElementById("id_q"); if (field) { field.focus(); field.select(); } });</script>

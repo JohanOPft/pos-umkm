@@ -2,13 +2,16 @@
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+import uuid
+import secrets
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q, Sum
 from django.utils import timezone
 
-from core.models import CashSession, Discount, Product, StockMovement
+from core.models import CashSession, Discount, Payment, Product, Sale, SaleItem, StockMovement
 
 
 def calculate_discount_amount(base, kind, value):
@@ -138,6 +141,10 @@ def close_cash_session(*, session_id, physical_cash, user, cash_sales_net=Decima
     physical = Decimal(physical_cash)
     if physical < 0:
         raise ValidationError({"physical_cash": "Uang fisik tidak boleh negatif."})
+    cash_sales_net = Sale.objects.filter(cash_session=session).aggregate(
+        total=Sum("payments__amount", filter=Q(payments__method=Payment.Method.CASH)),
+    )["total"] or Decimal("0.00")
+    cash_sales_net -= Sale.objects.filter(cash_session=session).aggregate(total=Sum("change"))["total"] or Decimal("0.00")
     expected = calculate_expected_cash(session.opening_balance, cash_sales_net)
     session.expected_balance = expected
     session.physical_cash = physical
@@ -154,6 +161,67 @@ class StockMovementError(Exception):
 
 class InsufficientStockError(StockMovementError):
     """Raised when a movement would make stock negative."""
+
+
+@transaction.atomic
+def create_sale(*, cart, cash_session_id, cashier, cash_amount, qris_amount, idempotency_key,
+                special_amount=Decimal("0"), qris_confirmed=False):
+    """Persist a fully server-priced sale, tender and stock movements atomically."""
+    existing = Sale.objects.filter(idempotency_key=idempotency_key).first()
+    if existing:
+        return existing, False
+    session = CashSession.objects.select_for_update().filter(pk=cash_session_id, closed_at__isnull=True).first()
+    if not session:
+        raise ValidationError("Sesi kasir tidak terbuka.")
+    existing = Sale.objects.filter(idempotency_key=idempotency_key).first()
+    if existing:
+        return existing, False
+    if not cart:
+        raise ValidationError("Keranjang masih kosong.")
+    products = list(Product.objects.select_for_update().filter(pk__in=cart, is_archived=False).order_by("pk"))
+    if len(products) != len(cart):
+        raise ValidationError("Produk keranjang tidak tersedia.")
+    items = []
+    for product in products:
+        quantity = cart.get(str(product.pk))
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+            raise ValidationError("Jumlah produk tidak valid.")
+        if quantity > product.stock:
+            raise InsufficientStockError(f"Stok {product.name} tidak mencukupi.")
+        items.append({"product": product, "quantity": quantity})
+    discounts = list(Discount.objects.filter(is_active=True).select_related("product"))
+    product_discounts = {d.product_id: d for d in discounts if d.scope == Discount.Scope.PRODUCT}
+    transaction_discount = next((d for d in discounts if d.scope == Discount.Scope.TRANSACTION), None)
+    totals = calculate_cart_discounts(items, product_discounts, transaction_discount, special_amount)
+    cash, qris = Decimal(cash_amount), Decimal(qris_amount)
+    if cash < 0 or qris < 0 or cash + qris < totals["total"]:
+        raise ValidationError("Pembayaran kurang dari total transaksi.")
+    if qris and qris > totals["total"]:
+        raise ValidationError("Nominal QRIS tidak boleh melebihi total transaksi.")
+    if qris and not qris_confirmed:
+        raise ValidationError("Konfirmasi penerimaan QRIS terlebih dahulu.")
+    sale = Sale.objects.create(
+        number=f"TRX-{timezone.localtime():%Y%m%d%H%M%S}-{secrets.token_hex(3).upper()}",
+        idempotency_key=idempotency_key, cash_session=session, cashier=cashier,
+        subtotal=totals["subtotal"], product_discount=totals["product_discount"],
+        transaction_discount=totals["transaction_discount"], special_discount=totals["special_discount"],
+        total=totals["total"], change=max(cash + qris - totals["total"], Decimal("0")),
+    )
+    if cash:
+        Payment.objects.create(sale=sale, method=Payment.Method.CASH, amount=cash)
+    if qris:
+        Payment.objects.create(sale=sale, method=Payment.Method.QRIS, amount=qris)
+    line_data = {line["product"].pk: line for line in totals["lines"]}
+    for item in items:
+        product, quantity = item["product"], item["quantity"]
+        line = line_data[product.pk]
+        SaleItem.objects.create(sale=sale, product=product, product_name=product.name, quantity=quantity,
+            selling_price_snapshot=product.selling_price, average_cost_snapshot=product.average_cost,
+            product_discount=line["product_discount"], line_total=line["line_total"])
+        apply_stock_movement(product_id=product.pk, movement_type=StockMovement.MovementType.SALE,
+            quantity=-quantity, reason="Penjualan", reference=sale.number, user=cashier,
+            idempotency_key=uuid.uuid5(idempotency_key, str(product.pk)))
+    return sale, True
 
 
 @transaction.atomic

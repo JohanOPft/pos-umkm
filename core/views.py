@@ -20,8 +20,41 @@ from core.models import ActivityLog, CashSession, Category, Discount, PriceHisto
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, close_cash_session, open_cash_session,
-                           verify_special_discount_pin)
+                           verify_special_discount_pin, create_sale)
 from core.templatetags.rupiah import format_rupiah
+
+
+class RupiahDecimalField(forms.DecimalField):
+    """Accept Indonesian grouping (20.000) and decimal comma (20.000,50)."""
+    default_error_messages = {"invalid": "Masukkan nominal yang valid, misalnya 20000 atau 20.000."}
+
+    def clean(self, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return Decimal("0") if not self.required else super().clean(value)
+        raw = str(value).strip()
+        if "," in raw:
+            whole, fraction = raw.split(",", 1)
+            if not fraction.isdigit() or not whole:
+                raise forms.ValidationError(self.error_messages["invalid"], code="invalid")
+            groups = whole.split(".")
+            if not (groups[0].isdigit() and len(groups[0]) <= 3 and all(len(g) == 3 and g.isdigit() for g in groups[1:])):
+                if len(groups) != 1 or not groups[0].isdigit():
+                    raise forms.ValidationError(self.error_messages["invalid"], code="invalid")
+            normalized = "".join(groups) + "." + fraction
+        elif "." in raw:
+            groups = raw.split(".")
+            if len(groups) > 1 and len(groups[-1]) == 3 and all(g.isdigit() for g in groups) and 1 <= len(groups[0]) <= 3:
+                normalized = "".join(groups)
+            elif len(groups) == 2 and groups[0].isdigit() and groups[1].isdigit():
+                normalized = raw
+            else:
+                raise forms.ValidationError(self.error_messages["invalid"], code="invalid")
+        else:
+            normalized = raw
+        try:
+            return super().clean(normalized)
+        except forms.ValidationError:
+            raise
 
 User = get_user_model()
 
@@ -163,13 +196,22 @@ class StockAdjustmentForm(forms.Form):
 
 
 class CashSessionOpenForm(forms.Form):
-    opening_balance = forms.DecimalField(label="Modal awal", min_value=Decimal("0"), max_digits=14, decimal_places=2,
-        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+    opening_balance = RupiahDecimalField(label="Modal awal", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+        widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
 
 
 class CashSessionCloseForm(forms.Form):
-    physical_cash = forms.DecimalField(label="Uang fisik", min_value=Decimal("0"), max_digits=14, decimal_places=2,
-        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+    physical_cash = RupiahDecimalField(label="Uang fisik", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+        widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
+
+
+class CheckoutPaymentForm(forms.Form):
+    cash_amount = RupiahDecimalField(label="Tunai diterima", required=False, max_digits=14, decimal_places=2,
+        min_value=Decimal("0"), widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
+    qris_amount = RupiahDecimalField(label="QRIS diterima", required=False, max_digits=14, decimal_places=2,
+        min_value=Decimal("0"), widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
+    idempotency_key = forms.UUIDField(widget=forms.HiddenInput())
+    qris_confirmed = forms.BooleanField(required=False)
 
 
 class CartItemForm(forms.Form):
@@ -185,8 +227,8 @@ class DiscountSettingForm(forms.Form):
                                      widget=forms.Select(attrs={"class": "form-select", "id": "discount-product"}))
     kind = forms.ChoiceField(label="Jenis diskon", choices=Discount.Kind.choices,
                              widget=forms.Select(attrs={"class": "form-select"}))
-    value = forms.DecimalField(label="Nilai", min_value=Decimal("0"), max_digits=14, decimal_places=2,
-                               widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+    value = RupiahDecimalField(label="Nilai", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+                               widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
     is_active = forms.BooleanField(label="Diskon aktif", required=False, initial=True,
                                    widget=forms.CheckboxInput(attrs={"class": "form-check-input"}))
 
@@ -208,8 +250,8 @@ class DiscountSettingForm(forms.Form):
 
 
 class SpecialDiscountForm(forms.Form):
-    amount = forms.DecimalField(label="Diskon khusus nominal", min_value=Decimal("0"), max_digits=14, decimal_places=2,
-                                widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+    amount = RupiahDecimalField(label="Diskon khusus nominal", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+                                widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
     owner_pin = forms.CharField(label="PIN Pemilik", max_length=32, required=False,
                                 widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "off"}))
 
@@ -320,6 +362,7 @@ def point_of_sale(request):
     results = Product.objects.none()
     form = None
     special_form = None
+    checkout_form = None
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "search":
@@ -419,6 +462,29 @@ def point_of_sale(request):
                 messages.error(request, "Periksa nominal diskon dan PIN Pemilik.")
         elif action == "clear_search":
             return redirect("point_of_sale")
+        elif action == "checkout":
+            checkout_form = CheckoutPaymentForm(request.POST)
+            if checkout_form.is_valid():
+              try:
+                token = checkout_form.cleaned_data["idempotency_key"]
+                cash = checkout_form.cleaned_data["cash_amount"]
+                qris = checkout_form.cleaned_data["qris_amount"]
+                special = Decimal(request.session.get("diskon_khusus", "0"))
+                sale, created = create_sale(
+                    cart=cart, cash_session_id=active_session.pk, cashier=request.user,
+                    cash_amount=cash, qris_amount=qris, idempotency_key=token,
+                    special_amount=special, qris_confirmed=checkout_form.cleaned_data["qris_confirmed"],
+                )
+              except (ValueError, ValidationError, InsufficientStockError) as error:
+                messages.error(request, error.messages[0] if hasattr(error, "messages") else str(error))
+              else:
+                request.session.pop(cart_key, None)
+                request.session.pop("diskon_khusus", None)
+                request.session.pop("diskon_khusus_pemilik", None)
+                request.session.pop("sale_idempotency_key", None)
+                request.session.modified = True
+                messages.success(request, f"Transaksi {sale.number} berhasil disimpan." if created else f"Transaksi {sale.number} sudah diproses.")
+                return redirect("point_of_sale")
     elif request.method == "GET":
         query = request.GET.get("q", "").strip()
         if query:
@@ -456,10 +522,22 @@ def point_of_sale(request):
         line.update({key: calculated[key] for key in ("line_subtotal", "product_discount", "line_total")})
     special_form = special_form or SpecialDiscountForm(initial={"amount": request.session.get("diskon_khusus", "")})
     approving_owner = User.objects.filter(pk=request.session.get("diskon_khusus_pemilik"), role=User.Role.OWNER).first()
+    sale_key = request.session.get("sale_idempotency_key")
+    if not sale_key:
+        sale_key = str(uuid.uuid4())
+        request.session["sale_idempotency_key"] = sale_key
+    if checkout_form is None:
+        checkout_form = CheckoutPaymentForm(initial={"cash_amount": breakdown["total"], "qris_amount": 0,
+                                                     "idempotency_key": sale_key})
+    elif not checkout_form.is_bound:
+        checkout_form = CheckoutPaymentForm(initial={"cash_amount": breakdown["total"], "qris_amount": 0,
+                                                     "idempotency_key": sale_key})
     return render(request, "core/point_of_sale.html", {
         "results": results, "query": query, "items": items, "subtotal": breakdown["subtotal"],
         "discount_breakdown": breakdown, "active_session": active_session,
         "form": form, "special_form": special_form, "approving_owner": approving_owner,
+        "sale_idempotency_key": sale_key,
+        "checkout_form": checkout_form,
     })
 
 

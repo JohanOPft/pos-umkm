@@ -131,6 +131,41 @@ class CashSession(models.Model):
         return self.closed_at is None
 
 
+class Sale(models.Model):
+    number = models.CharField(max_length=32, unique=True)
+    idempotency_key = models.UUIDField(unique=True)
+    cash_session = models.ForeignKey(CashSession, on_delete=models.PROTECT, related_name="sales")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="sales")
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    subtotal = models.DecimalField(max_digits=14, decimal_places=2)
+    product_discount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    transaction_discount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    special_discount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    total = models.DecimalField(max_digits=14, decimal_places=2)
+    change = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+
+
+class SaleItem(models.Model):
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="items")
+    product = models.ForeignKey("core.Product", on_delete=models.PROTECT, related_name="sale_items")
+    product_name = models.CharField(max_length=150)
+    quantity = models.PositiveIntegerField()
+    selling_price_snapshot = models.DecimalField(max_digits=14, decimal_places=2)
+    average_cost_snapshot = models.DecimalField(max_digits=14, decimal_places=2)
+    product_discount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    line_total = models.DecimalField(max_digits=14, decimal_places=2)
+
+
+class Payment(models.Model):
+    class Method(models.TextChoices):
+        CASH = "cash", "Tunai"
+        QRIS = "qris", "QRIS"
+
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="payments")
+    method = models.CharField(max_length=8, choices=Method.choices)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+
+
 class Category(models.Model):
     name = models.CharField("Nama kategori", max_length=100)
     name_key = models.CharField(max_length=300, unique=True, editable=False)

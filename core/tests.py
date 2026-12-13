@@ -8,11 +8,12 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement
+from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, SaleItem, Payment
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, calculate_discount_amount,
-                           calculate_expected_cash, open_cash_session, verify_special_discount_pin)
+                           calculate_expected_cash, open_cash_session, verify_special_discount_pin, create_sale)
 from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal
+from core.views import RupiahDecimalField, CheckoutPaymentForm, CashSessionOpenForm, CashSessionCloseForm, SpecialDiscountForm
 
 User = get_user_model()
 
@@ -27,6 +28,30 @@ class RupiahFormattingTests(SimpleTestCase):
 
 
 class DiscountCalculationTests(SimpleTestCase):
+    def test_nominal_rupiah_menerima_titik_ribuan_dan_koma_desimal(self):
+        field = RupiahDecimalField(max_digits=14, decimal_places=2)
+        self.assertEqual(field.clean("20.000"), Decimal("20000"))
+        self.assertEqual(field.clean("20.000,50"), Decimal("20000.50"))
+        self.assertEqual(field.clean("20000.00"), Decimal("20000.00"))
+
+    def test_nominal_kosong_pembayaran_dianggap_nol_dan_invalid_ditolak(self):
+        form = CheckoutPaymentForm({"cash_amount": "", "qris_amount": "3500", "idempotency_key": str(uuid.uuid4())})
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["cash_amount"], Decimal("0"))
+        self.assertEqual(form.cleaned_data["qris_amount"], Decimal("3500"))
+        for invalid in ("abc", "Rp3.500", "-1"):
+            form = CheckoutPaymentForm({"cash_amount": invalid, "qris_amount": "", "idempotency_key": str(uuid.uuid4())})
+            self.assertFalse(form.is_valid())
+            self.assertTrue(form.errors["cash_amount"])
+
+    def test_form_nominal_lain_menggunakan_validasi_rupiah(self):
+        opening = CashSessionOpenForm({"opening_balance": "20.000"})
+        self.assertTrue(opening.is_valid(), opening.errors)
+        self.assertEqual(opening.cleaned_data["opening_balance"], Decimal("20000"))
+        self.assertFalse(CashSessionOpenForm({"opening_balance": "dua"}).is_valid())
+        self.assertFalse(CashSessionCloseForm({"physical_cash": "Rp100"}).is_valid())
+        self.assertFalse(SpecialDiscountForm({"amount": "-1", "owner_pin": "123456"}).is_valid())
+
     def test_potongan_persen_nominal_dan_batas_total_dibulatkan_setengah_ke_atas(self):
         self.assertEqual(calculate_discount_amount(Decimal("10000"), Discount.Kind.PERCENT, Decimal("12.5")), Decimal("1250"))
         self.assertEqual(calculate_discount_amount(Decimal("10000"), Discount.Kind.AMOUNT, Decimal("500.50")), Decimal("501"))
@@ -247,6 +272,70 @@ class PointOfSaleCartTests(TestCase):
         self.open_register()
         response = self.client.post("/kasir/", {"action": "search", "q": "0000000"})
         self.assertContains(response, "Produk tidak ditemukan")
+
+    def test_pembayaran_gabungan_snapshot_stok_kembalian_dan_idempotensi(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 2})
+        token = str(uuid.uuid4())
+        payload = {"action": "checkout", "idempotency_key": token, "cash_amount": "20000", "qris_amount": "5000", "qris_confirmed": "yes"}
+        self.assertRedirects(self.client.post("/kasir/", payload), "/kasir/")
+        self.assertRedirects(self.client.post("/kasir/", payload), "/kasir/")
+        sale = Sale.objects.get()
+        self.assertEqual(sale.total, Decimal("25000.00"))
+        self.assertEqual(sale.change, Decimal("0.00"))
+        self.assertEqual(sale.items.get().selling_price_snapshot, Decimal("12500.00"))
+        self.assertEqual(sale.items.get().average_cost_snapshot, Decimal("0.00"))
+        self.assertEqual(sale.payments.count(), 2)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 1)
+
+    def test_kolom_tunai_kosong_dan_qris_3500_dapat_dibayar(self):
+        self.open_register()
+        self.product.refresh_from_db()
+        self.product.selling_price = Decimal("3500.00")
+        self.product.save()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "", "qris_amount": "3500", "qris_confirmed": "yes"})
+        self.assertRedirects(response, "/kasir/")
+        self.assertEqual(Sale.objects.get().payments.get().method, Payment.Method.QRIS)
+
+    def test_input_checkout_tidak_valid_menampilkan_pesan_indonesia(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "huruf", "qris_amount": "", "qris_confirmed": "yes"})
+        self.assertContains(response, "Masukkan nominal yang valid")
+        self.assertEqual(Sale.objects.count(), 0)
+
+    def test_qris_tanpa_konfirmasi_dan_stok_gagal_membatalkan_semua(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        token = uuid.uuid4()
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(token), "cash_amount": "0", "qris_amount": "12500"})
+        self.assertContains(response, "Konfirmasi penerimaan QRIS")
+        self.assertEqual(Sale.objects.count(), 0)
+        with patch("core.services.apply_stock_movement", side_effect=RuntimeError("gagal setelah simpan item")):
+            with self.assertRaises(RuntimeError):
+                create_sale(cart={str(self.product.pk): 1}, cash_session_id=CashSession.objects.get().pk,
+                    cashier=self.cashier, cash_amount=Decimal("12500"), qris_amount=Decimal("0"),
+                    idempotency_key=uuid.uuid4())
+        self.assertEqual(Sale.objects.count(), 0)
+        self.assertEqual(SaleItem.objects.count(), 0)
+        self.assertEqual(Payment.objects.count(), 0)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 3)
+
+    def test_tunai_bersih_masuk_ke_saldo_tutup_kasir(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "15000", "qris_amount": "0"})
+        response = self.client.post("/kasir/sesi/", {"physical_cash": "62500"})
+        self.assertRedirects(response, "/kasir/sesi/")
+        session = CashSession.objects.get()
+        self.assertEqual(session.expected_balance, Decimal("62500.00"))
+        self.assertEqual(session.difference, Decimal("0.00"))
 
 
 class HalamanBerandaTests(TestCase):
