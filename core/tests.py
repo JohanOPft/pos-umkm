@@ -1,6 +1,6 @@
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError
-from django.test import Client, SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 User = get_user_model()
 
@@ -73,3 +73,45 @@ class UserModelTests(TestCase):
         response = client.post("/keluar/")
         self.assertRedirects(response, "/masuk/")
         self.assertNotIn("_auth_user_id", client.session)
+
+
+@override_settings(ROOT_URLCONF="core.tests_urls")
+class RoleAccessTests(TestCase):
+    def test_kasir_ditolak_membuka_url_khusus_pemilik(self):
+        cashier = User.objects.create_user(
+            username="kasir", password="KataSandi-kasir-123!", role=User.Role.CASHIER
+        )
+        self.client.force_login(cashier)
+
+        response = self.client.get("/khusus-pemilik/")
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_pemilik_dapat_membuka_url_khusus_pemilik(self):
+        owner = User.objects.create_user(username="pemilik", password="KataSandi-pemilik-123!")
+        self.client.force_login(owner)
+
+        response = self.client.get("/khusus-pemilik/")
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_kasir_dapat_membuka_area_kasir_dan_pemilik(self):
+        cashier = User.objects.create_user(
+            username="kasir", password="KataSandi-kasir-123!", role=User.Role.CASHIER
+        )
+        self.client.force_login(cashier)
+
+        response = self.client.get("/kasir-dan-pemilik/")
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_stok_masuk_menghormati_izin_kasir(self):
+        cashier = User.objects.create_user(
+            username="kasir", password="KataSandi-kasir-123!", role=User.Role.CASHIER,
+            can_receive_stock=True,
+        )
+        self.client.force_login(cashier)
+
+        response = self.client.get("/stok-masuk/")
+
+        self.assertEqual(response.status_code, 200)
