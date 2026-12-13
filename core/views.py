@@ -14,9 +14,10 @@ from django.utils import timezone
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, Category, PriceHistory, Product, StockMovement
-from core.permissions import owner_required, stock_in_required
-from core.services import InsufficientStockError, apply_stock_movement
+from core.models import ActivityLog, CashSession, Category, PriceHistory, Product, StockMovement
+from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
+from core.services import (InsufficientStockError, apply_stock_movement,
+                           close_cash_session, open_cash_session)
 
 
 class CategoryForm(forms.ModelForm):
@@ -155,6 +156,16 @@ class StockAdjustmentForm(forms.Form):
     idempotency_key = forms.UUIDField(widget=forms.HiddenInput(), initial=uuid.uuid4)
 
 
+class CashSessionOpenForm(forms.Form):
+    opening_balance = forms.DecimalField(label="Modal awal", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+
+
+class CashSessionCloseForm(forms.Form):
+    physical_cash = forms.DecimalField(label="Uang fisik", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+
+
 @login_required
 def beranda(request):
     return render(request, "core/beranda.html")
@@ -180,6 +191,35 @@ class AuditLogoutView(LogoutView):
 def activity_log(request):
     entries = ActivityLog.objects.select_related("user").all()[:200]
     return render(request, "core/activity_log.html", {"activity_logs": entries})
+
+
+@owner_or_cashier_required
+def cash_session(request):
+    session = CashSession.objects.filter(closed_at__isnull=True).first()
+    if request.method == "POST" and not session:
+        form = CashSessionOpenForm(request.POST)
+        if form.is_valid():
+            try:
+                session = open_cash_session(opening_balance=form.cleaned_data["opening_balance"], user=request.user)
+            except ValidationError as error:
+                form.add_error(None, error.messages[0] if hasattr(error, "messages") else str(error))
+            else:
+                log_activity(user=request.user, activity="kasir.dibuka", object_type="sesi_kasir", object_id=session.pk,
+                             changes={"modal_awal": str(session.opening_balance)})
+                messages.success(request, "Sesi kasir berhasil dibuka.")
+                return redirect("cash_session")
+    elif request.method == "POST" and session:
+        form = CashSessionCloseForm(request.POST)
+        if form.is_valid():
+            session = close_cash_session(session_id=session.pk, physical_cash=form.cleaned_data["physical_cash"], user=request.user)
+            log_activity(user=request.user, activity="kasir.ditutup", object_type="sesi_kasir", object_id=session.pk,
+                         changes={"saldo_seharusnya": str(session.expected_balance), "uang_fisik": str(session.physical_cash), "selisih": str(session.difference)})
+            messages.success(request, f"Sesi ditutup. Selisih kas: Rp {session.difference}.")
+            return redirect("cash_session")
+    else:
+        form = CashSessionCloseForm() if session else CashSessionOpenForm()
+    last_closed = None if session else CashSession.objects.filter(closed_at__isnull=False).first()
+    return render(request, "core/cash_session.html", {"session": session, "last_closed": last_closed, "form": form})
 
 
 @owner_required

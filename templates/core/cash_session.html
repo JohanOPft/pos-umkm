@@ -1,0 +1,35 @@
+{% extends "core/layout.html" %}
+
+{% block title %}Buka/tutup kasir | POS UMKM{% endblock %}
+
+{% block content %}
+<h1 class="h2 mb-4">Buka/tutup kasir</h1>
+{% if messages %}{% for message in messages %}<div class="alert alert-success">{{ message }}</div>{% endfor %}{% endif %}
+{% if session %}
+  <div class="card mb-4"><div class="card-body">
+    <h2 class="h5">Sesi terbuka</h2>
+    <p class="mb-0">Modal awal: <strong>Rp {{ session.opening_balance }}</strong></p>
+  </div></div>
+  <form method="post" class="card card-body" novalidate>
+    {% csrf_token %}<h2 class="h5">Tutup sesi</h2>
+    <p class="text-secondary">Hitung seluruh uang tunai di laci. QRIS tidak dihitung.</p>
+    {{ form.non_field_errors }}
+    <div class="mb-3">{{ form.physical_cash.label_tag }}{{ form.physical_cash }}{{ form.physical_cash.errors }}</div>
+    <button class="btn btn-primary align-self-start" type="submit">Tutup kasir</button>
+  </form>
+{% else %}
+  {% if last_closed %}
+  <div class="alert alert-info"><h2 class="h5">Hasil sesi terakhir</h2>
+    <p class="mb-1">Saldo seharusnya: <strong>Rp {{ last_closed.expected_balance }}</strong></p>
+    <p class="mb-1">Uang fisik: <strong>Rp {{ last_closed.physical_cash }}</strong></p>
+    <p class="mb-0">Selisih: <strong>Rp {{ last_closed.difference }}</strong></p>
+  </div>
+  {% endif %}
+  <form method="post" class="card card-body" novalidate>
+    {% csrf_token %}<h2 class="h5">Buka sesi</h2>
+    {{ form.non_field_errors }}
+    <div class="mb-3">{{ form.opening_balance.label_tag }}{{ form.opening_balance }}{{ form.opening_balance.errors }}</div>
+    <button class="btn btn-primary align-self-start" type="submit">Buka kasir</button>
+  </form>
+{% endif %}
+{% endblock %}

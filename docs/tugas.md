@@ -19,7 +19,7 @@
 - [x] 3.4 Peringatan stok minimum (FR-ST-05)
 
 ## Fase 4: Kasir (terapkan K-02 s.d. K-08)
-- [ ] 4.1 Buka/tutup kasir (FR-KU-05; AC-18)
+- [x] 4.1 Buka/tutup kasir (FR-KU-05; AC-18; K-07)
 - [ ] 4.2 Pencarian, scanner, keranjang (FR-KS-01 s.d. 07; AC-02, 03)
 - [ ] 4.3 Diskon dan PIN (FR-KS-09, 10; AC-04, 19, 20)
 - [ ] 4.4 Pembayaran dan simpan atomik (FR-KS-08, 11 s.d. 16; AC-05, 07, 16, 17)

@@ -104,6 +104,30 @@ class ActivityLog(models.Model):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} — {self.actor_username} — {self.activity}"
 
 
+class CashSession(models.Model):
+    """One daily cash drawer session; nullable unique slot enforces one open row in DB."""
+    opened_at = models.DateTimeField(default=timezone.now)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    opening_balance = models.DecimalField("Modal awal", max_digits=14, decimal_places=2)
+    expected_balance = models.DecimalField("Saldo seharusnya", max_digits=14, decimal_places=2, null=True, blank=True)
+    physical_cash = models.DecimalField("Uang fisik", max_digits=14, decimal_places=2, null=True, blank=True)
+    difference = models.DecimalField("Selisih kas", max_digits=14, decimal_places=2, null=True, blank=True)
+    opened_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="cash_sessions_opened")
+    closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="cash_sessions_closed")
+    open_slot = models.CharField(max_length=8, unique=True, null=True, blank=True, editable=False)
+
+    class Meta:
+        ordering = ("-opened_at", "-pk")
+
+    def save(self, *args, **kwargs):
+        self.open_slot = "open" if self.closed_at is None else None
+        super().save(*args, **kwargs)
+
+    @property
+    def is_open(self):
+        return self.closed_at is None
+
+
 class Category(models.Model):
     name = models.CharField("Nama kategori", max_length=100)
     name_key = models.CharField(max_length=300, unique=True, editable=False)

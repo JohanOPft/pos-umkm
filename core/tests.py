@@ -8,10 +8,50 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, Category, PriceHistory, Product, StockMovement
-from core.services import InsufficientStockError, apply_stock_movement
+from core.models import ActivityLog, CashSession, Category, PriceHistory, Product, StockMovement
+from core.services import (InsufficientStockError, apply_stock_movement,
+                           calculate_expected_cash, open_cash_session)
 
 User = get_user_model()
+
+
+class CashSessionTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-kasir", password="Pass-pemilik-123!")
+        self.cashier = User.objects.create_user(username="kasir-sesi", password="Pass-kasir-123!", role=User.Role.CASHIER)
+
+    def test_buka_tutup_menghitung_selisih_mencatat_audit_dan_sesi_terkunci(self):
+        self.client.force_login(self.cashier)
+        response = self.client.post("/kasir/sesi/", {"opening_balance": "100000.00"})
+        self.assertRedirects(response, "/kasir/sesi/")
+        session = CashSession.objects.get()
+        self.assertEqual(session.opening_balance, Decimal("100000.00"))
+        self.assertEqual(ActivityLog.objects.get(activity="kasir.dibuka").user, self.cashier)
+
+        response = self.client.post("/kasir/sesi/", {"physical_cash": "125000.00"})
+        self.assertRedirects(response, "/kasir/sesi/")
+        session.refresh_from_db()
+        self.assertEqual(session.expected_balance, Decimal("100000.00"))
+        self.assertEqual(session.difference, Decimal("25000.00"))
+        self.assertFalse(session.is_open)
+        self.assertEqual(ActivityLog.objects.filter(activity="kasir.ditutup").count(), 1)
+        self.assertContains(self.client.get("/kasir/sesi/"), "25000,00")
+
+    def test_satu_sesi_terbuka_dibatasi_di_database(self):
+        from django.db import IntegrityError, transaction
+        open_cash_session(opening_balance=Decimal("0"), user=self.owner)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            CashSession.objects.create(opening_balance=Decimal("1"), opened_by=self.cashier)
+
+    def test_pemilik_dapat_membuka_dan_akses_role_lain_ditolak(self):
+        self.client.force_login(self.owner)
+        self.assertEqual(self.client.get("/kasir/sesi/").status_code, 200)
+        outsider = User.objects.create_user(username="staff", password="Pass-staff-123!", role="other")
+        self.client.force_login(outsider)
+        self.assertEqual(self.client.get("/kasir/sesi/").status_code, 403)
+
+    def test_perhitungan_saldo_menerima_tunai_bersih_tanpa_qris(self):
+        self.assertEqual(calculate_expected_cash(Decimal("50000"), Decimal("12500")), Decimal("62500"))
 
 
 class HalamanBerandaTests(TestCase):

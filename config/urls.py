@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.urls import path
 
-from core.views import (AuditLoginView, AuditLogoutView, activity_log, beranda,
+from core.views import (AuditLoginView, AuditLogoutView, activity_log, beranda, cash_session,
                         category_archive, category_create, category_edit, category_list)
 from core.views import (product_activate, product_archive, product_create, product_edit,
                         product_barcode_label, product_list, product_price_history)
@@ -13,6 +13,7 @@ urlpatterns = [
     path("masuk/", AuditLoginView.as_view(), name="login"),
     path("keluar/", AuditLogoutView.as_view(), name="logout"),
     path("pemilik/log-aktivitas/", activity_log, name="activity_log"),
+    path("kasir/sesi/", cash_session, name="cash_session"),
     path("pemilik/kategori/", category_list, name="category_list"),
     path("pemilik/kategori/tambah/", category_create, name="category_create"),
     path("pemilik/kategori/<int:pk>/ubah/", category_edit, name="category_edit"),

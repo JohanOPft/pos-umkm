@@ -1,12 +1,55 @@
 """Business services for inventory changes."""
 
 from datetime import date, datetime
+from decimal import Decimal
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from core.models import Product, StockMovement
+from core.models import CashSession, Product, StockMovement
+
+
+def calculate_expected_cash(opening_balance, cash_sales_net=Decimal("0.00")):
+    """Drawer balance: opening float plus cash tenders net of customer change.
+
+    Callers must pass cash tender less change; QRIS amounts are excluded.
+    This input is zero until the sales/payment workflow is implemented.
+    """
+    return Decimal(opening_balance) + Decimal(cash_sales_net)
+
+
+@transaction.atomic
+def open_cash_session(*, opening_balance, user):
+    amount = Decimal(opening_balance)
+    if amount < 0:
+        raise ValidationError({"opening_balance": "Modal awal tidak boleh negatif."})
+    if not getattr(user, "is_authenticated", False) or user.pk is None:
+        raise ValidationError({"user": "Pengguna yang masuk wajib dicatat."})
+    if CashSession.objects.filter(closed_at__isnull=True).exists():
+        raise ValidationError("Masih ada sesi kasir yang terbuka.")
+    try:
+        return CashSession.objects.create(opening_balance=amount, opened_by=user)
+    except IntegrityError:
+        raise ValidationError("Masih ada sesi kasir yang terbuka.")
+
+
+@transaction.atomic
+def close_cash_session(*, session_id, physical_cash, user, cash_sales_net=Decimal("0.00")):
+    session = CashSession.objects.select_for_update().get(pk=session_id)
+    if not session.is_open:
+        raise ValidationError("Sesi kasir sudah ditutup.")
+    physical = Decimal(physical_cash)
+    if physical < 0:
+        raise ValidationError({"physical_cash": "Uang fisik tidak boleh negatif."})
+    expected = calculate_expected_cash(session.opening_balance, cash_sales_net)
+    session.expected_balance = expected
+    session.physical_cash = physical
+    session.difference = physical - expected
+    session.closed_at = timezone.now()
+    session.closed_by = user
+    session.save(update_fields=("expected_balance", "physical_cash", "difference", "closed_at", "closed_by", "open_slot"))
+    return session
 
 
 class StockMovementError(Exception):
