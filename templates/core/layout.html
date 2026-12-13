@@ -18,6 +18,7 @@
           {% if request.user.role == "owner" %}
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'stock_out_create' %}">Stok keluar</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'stock_adjustment_create' %}">Penyesuaian stok</a>
+            <a class="btn btn-outline-light btn-sm me-2" href="{% url 'low_stock_list' %}">Stok menipis</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'product_list' %}">Produk</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'category_list' %}">Kategori</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'activity_log' %}">Log aktivitas</a>

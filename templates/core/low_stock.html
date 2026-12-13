@@ -1,0 +1,23 @@
+{% extends "core/layout.html" %}
+{% block title %}Stok menipis | POS UMKM{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div><h1 class="h3 mb-1">Stok menipis</h1><p class="text-secondary mb-0">Produk aktif dengan stok sama dengan atau di bawah batas minimum.</p></div>
+  <a class="btn btn-outline-secondary" href="{% url 'product_list' %}">Lihat produk</a>
+</div>
+<div class="card shadow-sm"><div class="table-responsive"><table class="table table-striped align-middle mb-0">
+  <thead><tr><th>Produk</th><th>SKU</th><th>Kategori</th><th class="text-end">Stok saat ini</th><th class="text-end">Stok minimum</th><th>Status</th></tr></thead>
+  <tbody>
+    {% for product in products %}
+    <tr class="table-warning">
+      <td>{{ product.name }}</td>
+      <td>{{ product.sku }}</td>
+      <td>{{ product.category.name }}</td>
+      <td class="text-end fw-semibold">{{ product.stock }}</td>
+      <td class="text-end">{{ product.minimum_stock }}</td>
+      <td><span class="badge text-bg-success">Aktif</span> <span class="badge text-bg-warning">Stok menipis</span></td>
+    </tr>
+    {% empty %}<tr><td colspan="6" class="text-center text-secondary py-4">Tidak ada produk aktif dengan stok menipis.</td></tr>{% endfor %}
+  </tbody>
+</table></div></div>
+{% endblock %}

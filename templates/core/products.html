@@ -9,8 +9,8 @@
   <thead><tr><th>Produk</th><th>SKU / Barcode</th><th>Kategori</th><th class="text-end">Harga beli</th><th class="text-end">Harga jual</th><th class="text-end">Stok</th><th>Status</th><th class="text-end">Aksi</th></tr></thead>
   <tbody>
     {% for product in products %}
-    <tr>
-      <td>{{ product.name }}<div class="small text-secondary">{{ product.unit }} · minimum {{ product.minimum_stock }}</div></td>
+    <tr{% if not product.is_archived and product.stock <= product.minimum_stock %} class="table-warning"{% endif %}>
+      <td>{{ product.name }} {% if not product.is_archived and product.stock <= product.minimum_stock %}<span class="badge text-bg-warning">Stok menipis</span>{% endif %}<div class="small text-secondary">{{ product.unit }} · minimum {{ product.minimum_stock }}</div></td>
       <td>{{ product.sku }}<div class="small text-secondary">{{ product.barcode|default:"—" }}</div></td>
       <td>{{ product.category.name }}</td>
       <td class="text-end">Rp{{ product.purchase_price|floatformat:2 }}</td>

@@ -9,7 +9,7 @@ from django.contrib.auth.views import LoginView, LogoutView
 from django.core.exceptions import ValidationError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from core.audit import log_activity
@@ -272,6 +272,27 @@ def product_list(request):
 
 
 @owner_required
+def low_stock_list(request):
+    products = Product.objects.filter(
+        is_archived=False,
+        stock__lte=F("minimum_stock"),
+    ).select_related("category").order_by("stock", "name", "pk")
+    return render(request, "core/low_stock.html", {"products": products})
+
+
+def _warn_if_low_stock(request, product_id):
+    product = Product.objects.filter(pk=product_id, is_archived=False).only(
+        "name", "stock", "minimum_stock"
+    ).first()
+    if product and product.stock <= product.minimum_stock:
+        messages.warning(
+            request,
+            f"Peringatan stok menipis: {product.name}, tersisa {product.stock} "
+            f"(batas minimum {product.minimum_stock}).",
+        )
+
+
+@owner_required
 def product_create(request):
     form = ProductForm(request.POST or None)
     if request.method == "POST" and form.is_valid():
@@ -474,6 +495,7 @@ def stock_in_create(request):
                 request,
                 f"Stok {product.name} berhasil ditambah. Stok sekarang {movement.stock_after}.",
             )
+            _warn_if_low_stock(request, product.pk)
             return redirect("stock_in_create")
 
     return render(request, "core/stock_in_form.html", {
@@ -535,6 +557,7 @@ def stock_out_create(request):
                 request,
                 f"Stok {product.name} berhasil dikeluarkan. Stok sekarang {movement.stock_after}.",
             )
+            _warn_if_low_stock(request, product.pk)
             return redirect("stock_out_create")
 
     return render(request, "core/stock_out_form.html", {
@@ -598,6 +621,7 @@ def stock_adjustment_create(request):
                 request,
                 f"Stok {product.name} disesuaikan menjadi {movement.stock_after}.",
             )
+            _warn_if_low_stock(request, product.pk)
             return redirect("stock_adjustment_create")
 
     return render(request, "core/stock_adjustment_form.html", {

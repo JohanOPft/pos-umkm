@@ -825,6 +825,101 @@ class StockOutAndAdjustmentTests(TestCase):
         self.assertEqual(self.product.stock, 10)
 
 
+class LowStockFeatureTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-stok-min", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Kategori Stok Minimum")
+        self.client.force_login(self.owner)
+
+    def create_product(self, sku, *, stock, minimum_stock, archived=False):
+        product = Product.objects.create(
+            sku=sku, name=f"Produk {sku}", category=self.category, minimum_stock=minimum_stock,
+        )
+        if stock:
+            apply_stock_movement(
+                product_id=product.pk,
+                movement_type=StockMovement.MovementType.OPENING,
+                quantity=stock,
+                reason="Persiapan tes",
+                user=self.owner,
+            )
+        if archived:
+            product.is_archived = True
+            product.save(update_fields=("is_archived",))
+        return product
+
+    def test_daftar_hanya_memuat_produk_aktif_di_bawah_atau_tepat_batas(self):
+        equal = self.create_product("MIN-EQ", stock=2, minimum_stock=2)
+        below = self.create_product("MIN-BELOW", stock=1, minimum_stock=3)
+        self.create_product("MIN-ABOVE", stock=4, minimum_stock=3)
+        self.create_product("MIN-ARCHIVE", stock=0, minimum_stock=3, archived=True)
+
+        response = self.client.get("/pemilik/stok-menipis/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.context["products"].values_list("pk", flat=True)), {equal.pk, below.pk})
+        self.assertContains(response, "Produk MIN-EQ")
+        self.assertContains(response, "Produk MIN-BELOW")
+        self.assertContains(response, "Stok saat ini")
+        self.assertContains(response, "Stok minimum")
+        self.assertContains(response, "Aktif")
+        self.assertNotContains(response, "MIN-ABOVE")
+        self.assertNotContains(response, "MIN-ARCHIVE")
+
+    def test_daftar_produk_menandai_stok_menipis_aktif_saja(self):
+        self.create_product("MARK-LOW", stock=1, minimum_stock=2)
+        self.create_product("MARK-HIGH", stock=3, minimum_stock=2)
+        self.create_product("MARK-ARCH", stock=0, minimum_stock=2, archived=True)
+
+        response = self.client.get("/pemilik/produk/")
+        self.assertContains(response, "Stok menipis")
+        self.assertContains(response, "Produk MARK-LOW")
+        self.assertEqual(response.content.count(b'class="badge text-bg-warning">Stok menipis</span>'), 1)
+
+    def test_daftar_stok_menipis_hanya_dapat_dilihat_pemilik(self):
+        cashier = User.objects.create_user(
+            username="kasir-stok-min", password="Pass-kasir-123!", role=User.Role.CASHIER,
+        )
+        self.client.force_login(cashier)
+        self.assertEqual(self.client.get("/pemilik/stok-menipis/").status_code, 403)
+
+    def test_peringatan_muncul_setelah_stok_masuk_mencapai_batas(self):
+        product = self.create_product("WARN-IN", stock=0, minimum_stock=3)
+        response = self.client.post("/stok/masuk/", {
+            "product": product.pk, "quantity": "3", "unit_purchase_price": "15.00",
+            "movement_date": "2026-12-14", "description": "Penerimaan",
+            "idempotency_key": str(uuid.uuid4()),
+        }, follow=True)
+        self.assertContains(response, "Peringatan stok menipis")
+        self.assertContains(response, "batas minimum 3")
+
+    def test_peringatan_muncul_setelah_stok_keluar_mencapai_batas(self):
+        product = self.create_product("WARN-OUT", stock=4, minimum_stock=3)
+        response = self.client.post("/stok/keluar/", {
+            "product": product.pk, "quantity": "1", "reason": "Barang rusak",
+            "idempotency_key": str(uuid.uuid4()),
+        }, follow=True)
+        self.assertContains(response, "Peringatan stok menipis")
+        self.assertContains(response, "tersisa 3")
+
+    def test_peringatan_muncul_setelah_penyesuaian_mencapai_batas(self):
+        product = self.create_product("WARN-ADJ", stock=5, minimum_stock=3)
+        response = self.client.post("/stok/penyesuaian/", {
+            "product": product.pk, "actual_stock": "3", "reason": "Hitung fisik",
+            "idempotency_key": str(uuid.uuid4()),
+        }, follow=True)
+        self.assertContains(response, "Peringatan stok menipis")
+        self.assertContains(response, "tersisa 3")
+
+    def test_tidak_ada_peringatan_jika_stok_setelah_perubahan_di_atas_batas(self):
+        product = self.create_product("WARN-OK", stock=3, minimum_stock=3)
+        response = self.client.post("/stok/masuk/", {
+            "product": product.pk, "quantity": "1", "unit_purchase_price": "15.00",
+            "movement_date": "2026-12-14", "description": "Penerimaan",
+            "idempotency_key": str(uuid.uuid4()),
+        }, follow=True)
+        self.assertNotContains(response, "Peringatan stok menipis")
+
+
 @override_settings(ROOT_URLCONF="core.tests_urls")
 class RoleAccessTests(TestCase):
     def test_kasir_ditolak_membuka_url_khusus_pemilik(self):
