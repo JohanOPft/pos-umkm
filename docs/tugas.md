@@ -15,7 +15,7 @@
 ## Fase 3: Stok (terapkan K-01, K-02, K-04)
 - [x] 3.1 Layanan pergerakan stok (FR-ST-06, 07)
 - [x] 3.2 Stok masuk dan HPP rata-rata (FR-ST-01, 08; K-01)
-- [ ] 3.3 Stok keluar dan penyesuaian (FR-ST-02 s.d. 04)
+- [x] 3.3 Stok keluar dan penyesuaian (FR-ST-02 s.d. 04)
 - [ ] 3.4 Peringatan stok minimum (FR-ST-05)
 
 ## Fase 4: Kasir (terapkan K-02 s.d. K-08)

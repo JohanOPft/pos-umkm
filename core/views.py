@@ -123,6 +123,38 @@ class StockInForm(forms.Form):
         self.fields["product"].queryset = Product.objects.filter(is_archived=False).order_by("name", "pk")
 
 
+class StockOutForm(forms.Form):
+    product = forms.ModelChoiceField(
+        label="Produk", queryset=Product.objects.all(),
+        widget=forms.Select(attrs={"class": "form-select", "id": "stock-out-product"}),
+    )
+    quantity = forms.IntegerField(
+        label="Jumlah", min_value=1,
+        widget=forms.NumberInput(attrs={"class": "form-control", "min": "1", "step": "1"}),
+    )
+    reason = forms.CharField(
+        label="Alasan", max_length=255,
+        widget=forms.Textarea(attrs={"class": "form-control", "rows": 3}),
+    )
+    idempotency_key = forms.UUIDField(widget=forms.HiddenInput(), initial=uuid.uuid4)
+
+
+class StockAdjustmentForm(forms.Form):
+    product = forms.ModelChoiceField(
+        label="Produk", queryset=Product.objects.all(),
+        widget=forms.Select(attrs={"class": "form-select", "id": "stock-adjustment-product"}),
+    )
+    actual_stock = forms.IntegerField(
+        label="Stok aktual", min_value=0,
+        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "1", "id": "stock-adjustment-actual"}),
+    )
+    reason = forms.CharField(
+        label="Alasan penyesuaian", max_length=255,
+        widget=forms.Textarea(attrs={"class": "form-control", "rows": 3}),
+    )
+    idempotency_key = forms.UUIDField(widget=forms.HiddenInput(), initial=uuid.uuid4)
+
+
 @login_required
 def beranda(request):
     return render(request, "core/beranda.html")
@@ -447,4 +479,128 @@ def stock_in_create(request):
     return render(request, "core/stock_in_form.html", {
         "form": form,
         "price_by_product": price_by_product,
+    })
+
+
+@owner_required
+def stock_out_create(request):
+    form = StockOutForm(request.POST or None)
+    stock_by_product = {
+        str(product.pk): product.stock
+        for product in Product.objects.only("pk", "stock")
+    }
+    if request.method == "POST" and form.is_valid():
+        values = form.cleaned_data
+        submission_key = values["idempotency_key"]
+        try:
+            with transaction.atomic():
+                if StockMovement.objects.filter(idempotency_key=submission_key).exists():
+                    messages.info(request, "Permintaan stok keluar ini sudah diproses.")
+                    return redirect("stock_out_create")
+
+                product = values["product"]
+                quantity = values["quantity"]
+                movement = apply_stock_movement(
+                    product_id=product.pk,
+                    movement_type=StockMovement.MovementType.OUTBOUND,
+                    quantity=-quantity,
+                    reason=values["reason"],
+                    reference=f"stok-keluar:{submission_key}",
+                    idempotency_key=submission_key,
+                    user=request.user,
+                )
+                log_activity(
+                    user=request.user,
+                    activity="stok.keluar.dicatat",
+                    object_type="produk",
+                    object_id=product.pk,
+                    changes={
+                        "sku": product.sku,
+                        "jumlah": quantity,
+                        "stok_sebelum": movement.stock_before,
+                        "stok_sesudah": movement.stock_after,
+                        "alasan": values["reason"],
+                        "referensi": movement.reference,
+                    },
+                )
+        except IntegrityError:
+            if StockMovement.objects.filter(idempotency_key=submission_key).exists():
+                messages.info(request, "Permintaan stok keluar ini sudah diproses.")
+                return redirect("stock_out_create")
+            raise
+        except (InsufficientStockError, ValidationError) as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(
+                request,
+                f"Stok {product.name} berhasil dikeluarkan. Stok sekarang {movement.stock_after}.",
+            )
+            return redirect("stock_out_create")
+
+    return render(request, "core/stock_out_form.html", {
+        "form": form,
+        "stock_by_product": stock_by_product,
+    })
+
+
+@owner_required
+def stock_adjustment_create(request):
+    form = StockAdjustmentForm(request.POST or None)
+    stock_by_product = {
+        str(product.pk): product.stock
+        for product in Product.objects.only("pk", "stock")
+    }
+    if request.method == "POST" and form.is_valid():
+        values = form.cleaned_data
+        submission_key = values["idempotency_key"]
+        try:
+            with transaction.atomic():
+                if StockMovement.objects.filter(idempotency_key=submission_key).exists():
+                    messages.info(request, "Permintaan penyesuaian ini sudah diproses.")
+                    return redirect("stock_adjustment_create")
+
+                product = Product.objects.select_for_update().get(pk=values["product"].pk)
+                delta = values["actual_stock"] - product.stock
+                if delta == 0:
+                    raise ValidationError("Stok aktual sama dengan stok sistem; tidak ada perubahan untuk dicatat.")
+                movement = apply_stock_movement(
+                    product_id=product.pk,
+                    movement_type=StockMovement.MovementType.ADJUSTMENT,
+                    quantity=delta,
+                    reason=values["reason"],
+                    reference=f"penyesuaian:{submission_key}",
+                    idempotency_key=submission_key,
+                    user=request.user,
+                )
+                log_activity(
+                    user=request.user,
+                    activity="stok.disesuaikan",
+                    object_type="produk",
+                    object_id=product.pk,
+                    changes={
+                        "sku": product.sku,
+                        "stok_sistem": movement.stock_before,
+                        "stok_aktual": values["actual_stock"],
+                        "selisih": delta,
+                        "alasan": values["reason"],
+                        "referensi": movement.reference,
+                    },
+                )
+        except IntegrityError:
+            if StockMovement.objects.filter(idempotency_key=submission_key).exists():
+                messages.info(request, "Permintaan penyesuaian ini sudah diproses.")
+                return redirect("stock_adjustment_create")
+            raise
+        except (InsufficientStockError, ValidationError) as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(
+                request,
+                f"Stok {product.name} disesuaikan menjadi {movement.stock_after}.",
+            )
+            return redirect("stock_adjustment_create")
+
+    return render(request, "core/stock_adjustment_form.html", {
+        "form": form,
+        "stock_by_product": stock_by_product,
     })

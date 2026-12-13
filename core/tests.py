@@ -695,6 +695,136 @@ class StockInTests(TestCase):
         self.assertEqual(StockMovement.objects.get().user, cashier)
 
 
+class StockOutAndAdjustmentTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-keluar", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Kategori Keluar")
+        self.product = Product.objects.create(
+            sku="OUT-001", name="Produk Keluar", category=self.category,
+            average_cost=Decimal("42.55"),
+        )
+        apply_stock_movement(
+            product_id=self.product.pk,
+            movement_type=StockMovement.MovementType.OPENING,
+            quantity=10,
+            reason="Stok awal uji",
+            user=self.owner,
+        )
+        self.client.force_login(self.owner)
+
+    def post_values(self, **overrides):
+        values = {
+            "product": self.product.pk,
+            "quantity": "3",
+            "reason": "Barang rusak",
+            "actual_stock": "7",
+            "idempotency_key": str(uuid.uuid4()),
+        }
+        values.update(overrides)
+        return values
+
+    def test_stok_keluar_wajib_alasan_mengurangi_stok_dan_menjaga_hpp(self):
+        payload = self.post_values()
+        response = self.client.post("/stok/keluar/", payload)
+        self.assertRedirects(response, "/stok/keluar/")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 7)
+        self.assertEqual(self.product.average_cost, Decimal("42.55"))
+        movement = StockMovement.objects.get(movement_type=StockMovement.MovementType.OUTBOUND)
+        self.assertEqual(movement.quantity, -3)
+        self.assertEqual(movement.stock_before, 10)
+        self.assertEqual(movement.stock_after, 7)
+        self.assertEqual(movement.reason, "Barang rusak")
+        self.assertEqual(movement.user, self.owner)
+        self.assertTrue(ActivityLog.objects.filter(activity="stok.keluar.dicatat", user=self.owner).exists())
+
+        response = self.client.post("/stok/keluar/", self.post_values(reason=""))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].has_error("reason"))
+        self.assertEqual(self.product.stock, 7)
+
+    def test_stok_keluar_menolak_stok_negatif_dan_pengiriman_ulang(self):
+        response = self.client.post("/stok/keluar/", self.post_values(quantity="11"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Stok tidak mencukupi")
+        self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.OUTBOUND).count(), 0)
+
+        payload = self.post_values(quantity="3")
+        self.client.post("/stok/keluar/", payload)
+        response = self.client.post("/stok/keluar/", payload, follow=True)
+        self.assertContains(response, "sudah diproses")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 7)
+        self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.OUTBOUND).count(), 1)
+        self.assertEqual(ActivityLog.objects.filter(activity="stok.keluar.dicatat").count(), 1)
+
+    def test_penyesuaian_menghitung_selisih_mencatat_dan_hpp_tetap(self):
+        response = self.client.post("/stok/penyesuaian/", self.post_values(actual_stock="7"))
+        self.assertRedirects(response, "/stok/penyesuaian/")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 7)
+        self.assertEqual(self.product.average_cost, Decimal("42.55"))
+        movement = StockMovement.objects.get(movement_type=StockMovement.MovementType.ADJUSTMENT)
+        self.assertEqual(movement.quantity, -3)
+        self.assertEqual(movement.stock_before, 10)
+        self.assertEqual(movement.stock_after, 7)
+        self.assertEqual(movement.reason, "Barang rusak")
+        adjustment_log = ActivityLog.objects.get(activity="stok.disesuaikan")
+        self.assertEqual(adjustment_log.changes["stok_sistem"], 10)
+        self.assertEqual(adjustment_log.changes["stok_aktual"], 7)
+        self.assertEqual(adjustment_log.changes["selisih"], -3)
+
+    def test_penyesuaian_mendukung_penambahan_selisih_dan_menolak_stok_sama(self):
+        self.client.post("/stok/penyesuaian/", self.post_values(actual_stock="13"))
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 13)
+        addition = StockMovement.objects.get(movement_type=StockMovement.MovementType.ADJUSTMENT)
+        self.assertEqual(addition.quantity, 3)
+        self.assertEqual(addition.stock_before, 10)
+        self.assertEqual(addition.stock_after, 13)
+
+        movement_count = StockMovement.objects.count()
+        response = self.client.post("/stok/penyesuaian/", self.post_values(actual_stock="13"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "tidak ada perubahan")
+        self.assertEqual(StockMovement.objects.count(), movement_count)
+        self.assertEqual(ActivityLog.objects.filter(activity="stok.disesuaikan").count(), 1)
+
+    def test_kirim_ulang_penyesuaian_tidak_mengubah_stok_dua_kali(self):
+        payload = self.post_values(actual_stock="6")
+        self.client.post("/stok/penyesuaian/", payload)
+        response = self.client.post("/stok/penyesuaian/", payload, follow=True)
+        self.assertContains(response, "sudah diproses")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 6)
+        self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.ADJUSTMENT).count(), 1)
+        self.assertEqual(ActivityLog.objects.filter(activity="stok.disesuaikan").count(), 1)
+
+    def test_penyesuaian_stok_dan_log_disimpan_atomik(self):
+        with patch("core.views.log_activity", side_effect=RuntimeError("gagal mencatat audit")):
+            with self.assertRaises(RuntimeError):
+                self.client.post("/stok/keluar/", self.post_values())
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 10)
+        self.assertFalse(StockMovement.objects.filter(movement_type=StockMovement.MovementType.OUTBOUND).exists())
+
+    def test_kasir_ditolak_meskipun_diizinkan_mencatat_stok_masuk(self):
+        cashier = User.objects.create_user(
+            username="kasir-terbatas", password="Pass-kasir-123!", role=User.Role.CASHIER,
+            can_receive_stock=True,
+        )
+        self.client.force_login(cashier)
+        for url, payload in (
+            ("/stok/keluar/", self.post_values()),
+            ("/stok/penyesuaian/", self.post_values(actual_stock="7")),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 403)
+                self.assertEqual(self.client.post(url, payload).status_code, 403)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 10)
+
+
 @override_settings(ROOT_URLCONF="core.tests_urls")
 class RoleAccessTests(TestCase):
     def test_kasir_ditolak_membuka_url_khusus_pemilik(self):

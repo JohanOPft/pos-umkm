@@ -5,7 +5,7 @@ from core.views import (AuditLoginView, AuditLogoutView, activity_log, beranda,
                         category_archive, category_create, category_edit, category_list)
 from core.views import (product_activate, product_archive, product_create, product_edit,
                         product_barcode_label, product_list, product_price_history)
-from core.views import stock_in_create
+from core.views import stock_adjustment_create, stock_in_create, stock_out_create
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -24,5 +24,7 @@ urlpatterns = [
     path("pemilik/produk/<int:pk>/riwayat-harga/", product_price_history, name="product_price_history"),
     path("pemilik/produk/<int:pk>/barcode/", product_barcode_label, name="product_barcode_label"),
     path("stok/masuk/", stock_in_create, name="stock_in_create"),
+    path("stok/keluar/", stock_out_create, name="stock_out_create"),
+    path("stok/penyesuaian/", stock_adjustment_create, name="stock_adjustment_create"),
     path("", beranda, name="beranda"),
 ]

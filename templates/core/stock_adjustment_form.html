@@ -1,0 +1,54 @@
+{% extends "core/layout.html" %}
+{% block title %}Penyesuaian stok | POS UMKM{% endblock %}
+{% block content %}
+<div class="row justify-content-center"><div class="col-lg-7">
+  <h1 class="h3 mb-1">Penyesuaian stok</h1>
+  <p class="text-secondary mb-4">Isi hasil hitung fisik; sistem menghitung selisih dari stok saat ini.</p>
+  {% for message in messages %}<div class="alert alert-{{ message.tags|default:'info' }}" role="status">{{ message }}</div>{% endfor %}
+  <div class="card shadow-sm"><div class="card-body">
+    <form method="post" novalidate>{% csrf_token %}
+      {% for error in form.non_field_errors %}<div class="alert alert-danger">{{ error }}</div>{% endfor %}
+      {{ form.idempotency_key }}
+      <div class="mb-3">
+        <label class="form-label" for="{{ form.product.id_for_label }}">{{ form.product.label }}</label>
+        {{ form.product }}
+        {% for error in form.product.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
+      </div>
+      <div class="mb-3"><span class="form-label d-block">Stok sistem saat ini</span><span id="stock-current" class="fw-semibold">Pilih produk</span></div>
+      <div class="mb-3">
+        <label class="form-label" for="{{ form.actual_stock.id_for_label }}">{{ form.actual_stock.label }}</label>
+        {{ form.actual_stock }}
+        {% for error in form.actual_stock.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
+        <div id="stock-delta" class="form-text">Selisih akan dihitung setelah stok aktual diisi.</div>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="{{ form.reason.id_for_label }}">{{ form.reason.label }}</label>
+        {{ form.reason }}
+        {% for error in form.reason.errors %}<div class="invalid-feedback d-block">{{ error }}</div>{% endfor %}
+      </div>
+      <button class="btn btn-primary" type="submit">Simpan penyesuaian</button>
+    </form>
+  </div></div>
+</div></div>
+{{ stock_by_product|json_script:"stock-quantities" }}
+<script>
+  const adjustProduct = document.getElementById("stock-adjustment-product");
+  const actualStock = document.getElementById("stock-adjustment-actual");
+  const currentStock = document.getElementById("stock-current");
+  const stockDelta = document.getElementById("stock-delta");
+  const adjustmentStocks = JSON.parse(document.getElementById("stock-quantities").textContent);
+  function showAdjustment() {
+    const stock = adjustmentStocks[adjustProduct.value];
+    currentStock.textContent = stock === undefined ? "Pilih produk" : stock;
+    if (stock === undefined || actualStock.value === "") {
+      stockDelta.textContent = "Selisih akan dihitung setelah stok aktual diisi.";
+      return;
+    }
+    const delta = Number(actualStock.value) - stock;
+    stockDelta.textContent = `Selisih: ${delta > 0 ? "+" : ""}${delta}`;
+  }
+  adjustProduct.addEventListener("change", showAdjustment);
+  actualStock.addEventListener("input", showAdjustment);
+  showAdjustment();
+</script>
+{% endblock %}
