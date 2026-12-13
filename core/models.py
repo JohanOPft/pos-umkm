@@ -3,6 +3,7 @@ from django.contrib.auth.hashers import check_password, make_password
 from django.contrib.auth.models import AbstractUser
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
+from django.core.exceptions import ValidationError
 from django.conf import settings
 
 
@@ -121,6 +122,24 @@ class Category(models.Model):
         super().save(*args, **kwargs)
 
 
+class ProductQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        if "stock" in kwargs:
+            raise ValidationError("Stok hanya boleh diubah melalui layanan pergerakan stok.")
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        if "stock" in fields:
+            raise ValidationError("Stok hanya boleh diubah melalui layanan pergerakan stok.")
+        return super().bulk_update(objs, fields, batch_size=batch_size)
+
+    def bulk_create(self, objs, **kwargs):
+        objs = list(objs)
+        if any(obj.stock for obj in objs):
+            raise ValidationError("Produk harus dibuat dengan stok nol; gunakan layanan pergerakan stok.")
+        return super().bulk_create(objs, **kwargs)
+
+
 class Product(models.Model):
     class BarcodeSource(models.TextChoices):
         MANUFACTURER = "manufacturer", "Pabrikan"
@@ -141,6 +160,8 @@ class Product(models.Model):
     minimum_stock = models.PositiveIntegerField("Stok minimum", default=0)
     is_archived = models.BooleanField("Diarsipkan", default=False)
 
+    objects = ProductQuerySet.as_manager()
+
     class Meta:
         ordering = ("name", "pk")
         verbose_name = "produk"
@@ -153,7 +174,17 @@ class Product(models.Model):
     def __str__(self):
         return f"{self.name} ({self.sku})"
 
-    def save(self, *args, **kwargs):
+    def save(self, *args, _stock_service=False, **kwargs):
+        if not _stock_service:
+            if self._state.adding and self.stock:
+                raise ValidationError("Produk harus dibuat dengan stok nol; gunakan layanan pergerakan stok.")
+            if not self._state.adding:
+                using = kwargs.get("using") or self._state.db
+                original_stock = type(self)._base_manager.using(using).filter(pk=self.pk).values_list(
+                    "stock", flat=True
+                ).first()
+                if original_stock is not None and original_stock != self.stock:
+                    raise ValidationError("Stok hanya boleh diubah melalui layanan pergerakan stok.")
         self.sku = self.sku.strip()
         self.sku_key = self.sku.casefold()
         self.barcode = self.barcode.strip() or None if self.barcode is not None else None
@@ -185,3 +216,65 @@ class PriceHistory(models.Model):
 
     def __str__(self):
         return f"{self.product} — {self.get_price_kind_display()} — {self.changed_at:%Y-%m-%d %H:%M:%S}"
+
+
+class ImmutableStockMovementQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError("Catatan pergerakan stok tidak dapat diubah.")
+
+    def delete(self):
+        raise ValidationError("Catatan pergerakan stok tidak dapat dihapus.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Catatan pergerakan stok tidak dapat diubah.")
+
+
+class StockMovement(models.Model):
+    class MovementType(models.TextChoices):
+        OPENING = "opening", "Stok awal"
+        INBOUND = "inbound", "Stok masuk"
+        OUTBOUND = "outbound", "Stok keluar"
+        SALE = "sale", "Penjualan"
+        VOID = "void", "Pembatalan penjualan"
+        ADJUSTMENT = "adjustment", "Penyesuaian"
+
+    created_at = models.DateTimeField("Waktu", auto_now_add=True, db_index=True)
+    product = models.ForeignKey(Product, verbose_name="Produk", on_delete=models.PROTECT,
+                                related_name="stock_movements")
+    movement_type = models.CharField("Jenis pergerakan", max_length=12, choices=MovementType.choices)
+    quantity = models.IntegerField(
+        "Perubahan jumlah stok",
+        help_text="Selisih bertanda: positif menambah stok dan negatif mengurangi stok.",
+    )
+    stock_before = models.PositiveIntegerField("Stok sebelum")
+    stock_after = models.PositiveIntegerField("Stok sesudah")
+    reason = models.CharField("Alasan", max_length=255)
+    reference = models.CharField("Referensi", max_length=100, blank=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name="Pengguna", on_delete=models.PROTECT,
+                             related_name="stock_movements")
+    actor_username = models.CharField("Nama pengguna", max_length=150)
+
+    objects = ImmutableStockMovementQuerySet.as_manager()
+
+    class Meta:
+        ordering = ("-created_at", "-pk")
+        verbose_name = "pergerakan stok"
+        verbose_name_plural = "pergerakan stok"
+        constraints = [
+            models.CheckConstraint(condition=~models.Q(quantity=0), name="stock_movement_quantity_nonzero"),
+            models.CheckConstraint(
+                condition=models.Q(stock_after=models.F("stock_before") + models.F("quantity")),
+                name="stock_movement_balance_consistent",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError("Catatan pergerakan stok tidak dapat diubah.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Catatan pergerakan stok tidak dapat dihapus.")
+
+    def __str__(self):
+        return f"{self.created_at:%Y-%m-%d %H:%M:%S} — {self.product} — {self.quantity:+d}"

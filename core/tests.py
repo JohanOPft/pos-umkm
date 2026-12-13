@@ -1,4 +1,5 @@
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from decimal import Decimal
 from django.db import IntegrityError, transaction
 from unittest.mock import patch
@@ -6,7 +7,8 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, Category, PriceHistory, Product
+from core.models import ActivityLog, Category, PriceHistory, Product, StockMovement
+from core.services import InsufficientStockError, apply_stock_movement
 
 User = get_user_model()
 
@@ -447,6 +449,113 @@ class ProductBarcodeTests(TestCase):
         self.assertTrue(svg.startswith("<svg"))
         self.assertIn("<rect", svg)
         self.assertEqual(code39_svg("kode?tidak-valid"), "")
+
+
+class StockMovementServiceTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-stok", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Kategori Stok")
+        self.product = Product.objects.create(sku="STK-001", name="Produk Stok", category=self.category)
+
+    def move(self, movement_type, quantity, **kwargs):
+        return apply_stock_movement(
+            product_id=self.product.pk,
+            movement_type=movement_type,
+            quantity=quantity,
+            reason=kwargs.pop("reason", "Alasan pengujian"),
+            user=kwargs.pop("user", self.owner),
+            **kwargs,
+        )
+
+    def test_layanan_memperbarui_stok_dan_mencatat_semua_field_pergerakan(self):
+        movement = self.move(
+            StockMovement.MovementType.OPENING, 10, reason="Saldo awal", reference="OP-001"
+        )
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 10)
+        self.assertEqual(movement.created_at is not None, True)
+        self.assertEqual(movement.product, self.product)
+        self.assertEqual(movement.movement_type, StockMovement.MovementType.OPENING)
+        self.assertEqual(movement.quantity, 10)
+        self.assertEqual(movement.stock_before, 0)
+        self.assertEqual(movement.stock_after, 10)
+        self.assertEqual(movement.reason, "Saldo awal")
+        self.assertEqual(movement.reference, "OP-001")
+        self.assertEqual(movement.user, self.owner)
+        self.assertEqual(movement.actor_username, self.owner.username)
+
+    def test_semua_jenis_pergerakan_menggunakan_delta_bertanda(self):
+        cases = [
+            (StockMovement.MovementType.OPENING, 10),
+            (StockMovement.MovementType.INBOUND, 4),
+            (StockMovement.MovementType.SALE, -3),
+            (StockMovement.MovementType.VOID, 3),
+            (StockMovement.MovementType.ADJUSTMENT, -2),
+            (StockMovement.MovementType.OUTBOUND, -1),
+        ]
+        for movement_type, quantity in cases:
+            self.move(movement_type, quantity)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 11)
+        self.assertEqual(StockMovement.objects.count(), len(cases))
+        for movement in StockMovement.objects.all():
+            self.assertEqual(movement.stock_after, movement.stock_before + movement.quantity)
+
+    def test_layanan_menolak_stok_negatif_tanpa_mengubah_data(self):
+        with self.assertRaises(InsufficientStockError):
+            self.move(StockMovement.MovementType.OUTBOUND, -1)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 0)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_layanan_menolak_delta_atau_metadata_yang_tidak_valid(self):
+        invalid = [
+            (StockMovement.MovementType.INBOUND, 0, "Alasan"),
+            (StockMovement.MovementType.INBOUND, 1.5, "Alasan"),
+            (StockMovement.MovementType.INBOUND, -1, "Alasan"),
+            (StockMovement.MovementType.SALE, 1, "Alasan"),
+            ("tidak_dikenal", 1, "Alasan"),
+            (StockMovement.MovementType.INBOUND, 1, "   "),
+        ]
+        for movement_type, quantity, reason in invalid:
+            with self.subTest(movement_type=movement_type, quantity=quantity, reason=reason):
+                with self.assertRaises(ValidationError):
+                    self.move(movement_type, quantity, reason=reason)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_perubahan_produk_hanya_dapat_mengubah_stok_lewat_layanan(self):
+        self.product.stock = 1
+        with self.assertRaises(ValidationError):
+            self.product.save()
+        with self.assertRaises(ValidationError):
+            Product.objects.filter(pk=self.product.pk).update(stock=1)
+        with self.assertRaises(ValidationError):
+            Product.objects.bulk_create([
+                Product(sku="STK-002", name="Produk bypass", category=self.category, stock=1)
+            ])
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 0)
+
+    def test_produk_dan_pergerakan_stok_disimpan_atomik(self):
+        with patch("core.services.StockMovement.objects.create", side_effect=RuntimeError("gagal mencatat")):
+            with self.assertRaises(RuntimeError):
+                self.move(StockMovement.MovementType.INBOUND, 5)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 0)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_catatan_pergerakan_tidak_dapat_diubah_atau_dihapus(self):
+        movement = self.move(StockMovement.MovementType.INBOUND, 5)
+        movement.reason = "Diubah"
+        with self.assertRaises(ValidationError):
+            movement.save()
+        with self.assertRaises(ValidationError):
+            movement.delete()
+        with self.assertRaises(ValidationError):
+            StockMovement.objects.filter(pk=movement.pk).update(reason="Diubah")
+        with self.assertRaises(ValidationError):
+            StockMovement.objects.filter(pk=movement.pk).delete()
+        self.assertTrue(StockMovement.objects.filter(pk=movement.pk, reason="Alasan pengujian").exists())
 
 
 @override_settings(ROOT_URLCONF="core.tests_urls")
