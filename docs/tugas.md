@@ -1,7 +1,7 @@
 # Daftar tugas
 
 ## Fase 1: Fondasi
-- [ ] 1.1 Proyek Django, koneksi MariaDB lewat .env, layout Bootstrap
+- [x] 1.1 Proyek Django, koneksi MariaDB lewat .env, layout Bootstrap
 - [ ] 1.2 Model Pengguna (role, PIN hash, izin stok masuk), login/logout (NFR-01)
 - [ ] 1.3 Pembatasan akses per role (AC-15)
 - [ ] 1.4 Log aktivitas
