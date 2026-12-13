@@ -36,16 +36,35 @@
 <section class="card"><div class="card-header fw-semibold">Keranjang</div>
   {% if items %}
   <div class="table-responsive"><table class="table align-middle mb-0">
-    <thead><tr><th>Produk</th><th class="text-end">Harga</th><th style="width: 190px">Jumlah</th><th class="text-end">Subtotal</th><th></th></tr></thead>
+    <thead><tr><th>Produk</th><th class="text-end">Harga</th><th style="width: 190px">Jumlah</th><th class="text-end">Subtotal</th><th class="text-end">Diskon produk</th><th class="text-end">Jumlah</th><th></th></tr></thead>
     <tbody>{% for item in items %}<tr>
       <td>{{ item.product.name }}<div class="small text-secondary">Stok tersedia: {{ item.product.stock }}</div></td>
       <td class="text-end">Rp{{ item.product.selling_price|rupiah }}</td>
       <td><form method="post" class="d-flex gap-2 align-items-center">{% csrf_token %}<input type="hidden" name="action" value="update">{{ item.form.product_id }}{{ item.form.quantity }}<button class="btn btn-sm btn-outline-primary" type="submit">Ubah</button></form></td>
       <td class="text-end">Rp{{ item.line_subtotal|rupiah }}</td>
+      <td class="text-end">{% if item.product_discount %}−Rp{{ item.product_discount|rupiah }}{% else %}—{% endif %}</td>
+      <td class="text-end">Rp{{ item.line_total|rupiah }}</td>
       <td class="text-end"><form method="post">{% csrf_token %}<input type="hidden" name="action" value="remove"><input type="hidden" name="product_id" value="{{ item.product.pk }}"><button class="btn btn-sm btn-outline-danger" type="submit" aria-label="Hapus {{ item.product.name }}">Hapus</button></form></td>
     </tr>{% endfor %}</tbody>
-    <tfoot><tr class="fw-bold"><td colspan="3" class="text-end">Subtotal</td><td class="text-end">Rp{{ subtotal|rupiah }}</td><td></td></tr></tfoot>
+    <tfoot>
+      <tr><td colspan="5" class="text-end">Subtotal</td><td class="text-end">Rp{{ subtotal|rupiah }}</td><td></td></tr>
+      {% if discount_breakdown.product_discount %}<tr><td colspan="5" class="text-end">Diskon produk</td><td class="text-end">−Rp{{ discount_breakdown.product_discount|rupiah }}</td><td></td></tr>{% endif %}
+      {% if discount_breakdown.transaction_discount %}<tr><td colspan="5" class="text-end">Diskon transaksi otomatis</td><td class="text-end">−Rp{{ discount_breakdown.transaction_discount|rupiah }}</td><td></td></tr>{% endif %}
+      {% if discount_breakdown.special_discount %}<tr><td colspan="5" class="text-end">Diskon khusus{% if approving_owner %}<div class="small text-secondary">Disetujui {{ approving_owner.username }}</div>{% endif %}</td><td class="text-end">−Rp{{ discount_breakdown.special_discount|rupiah }}</td><td></td></tr>{% endif %}
+      <tr class="fw-bold"><td colspan="5" class="text-end">Total</td><td class="text-end">Rp{{ discount_breakdown.total|rupiah }}</td><td></td></tr>
+    </tfoot>
   </table></div>
+  <div class="card-body border-top">
+    <h2 class="h5">Diskon khusus</h2>
+    <p class="text-secondary">Diskon nominal ini mengurangi total setelah diskon otomatis dan memerlukan PIN Pemilik. Jika PIN tidak tersedia atau terkunci, keranjang tetap dapat digunakan tanpa diskon khusus.</p>
+    <form method="post" class="row g-2 align-items-end" autocomplete="off">
+      {% csrf_token %}<input type="hidden" name="action" value="special_discount">
+      <div class="col-md-4"><label class="form-label" for="{{ special_form.amount.id_for_label }}">{{ special_form.amount.label }}</label>{{ special_form.amount }}{{ special_form.amount.errors }}</div>
+      <div class="col-md-4"><label class="form-label" for="{{ special_form.owner_pin.id_for_label }}">{{ special_form.owner_pin.label }}</label>{{ special_form.owner_pin }}{{ special_form.owner_pin.errors }}</div>
+      <div class="col-md-4"><button class="btn btn-outline-primary" type="submit">Terapkan dengan PIN</button></div>
+    </form>
+    {% if discount_breakdown.special_discount %}<form method="post" class="mt-2">{% csrf_token %}<input type="hidden" name="action" value="special_discount"><input type="hidden" name="amount" value="0"><button class="btn btn-sm btn-outline-secondary" type="submit">Hapus diskon khusus</button></form>{% endif %}
+  </div>
   {% else %}<div class="card-body text-secondary">Keranjang masih kosong. Cari atau pindai produk untuk mulai.</div>{% endif %}
 </section>
 <script>document.addEventListener("DOMContentLoaded", () => { const field = document.getElementById("id_q"); if (field) { field.focus(); field.select(); } });</script>

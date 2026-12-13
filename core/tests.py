@@ -8,9 +8,10 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, CashSession, Category, PriceHistory, Product, StockMovement
+from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement
 from core.services import (InsufficientStockError, apply_stock_movement,
-                           calculate_expected_cash, open_cash_session)
+                           calculate_cart_discounts, calculate_discount_amount,
+                           calculate_expected_cash, open_cash_session, verify_special_discount_pin)
 from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal
 
 User = get_user_model()
@@ -23,6 +24,125 @@ class RupiahFormattingTests(SimpleTestCase):
 
     def test_desimal_hpp_tetap_ditampilkan(self):
         self.assertEqual(format_rupiah_decimal(Decimal("100000.20")), "100.000,20")
+
+
+class DiscountCalculationTests(SimpleTestCase):
+    def test_potongan_persen_nominal_dan_batas_total_dibulatkan_setengah_ke_atas(self):
+        self.assertEqual(calculate_discount_amount(Decimal("10000"), Discount.Kind.PERCENT, Decimal("12.5")), Decimal("1250"))
+        self.assertEqual(calculate_discount_amount(Decimal("10000"), Discount.Kind.AMOUNT, Decimal("500.50")), Decimal("501"))
+        self.assertEqual(calculate_discount_amount(Decimal("100"), Discount.Kind.AMOUNT, Decimal("500")), Decimal("100"))
+
+    def test_nominal_produk_per_unit_lalu_diskon_transaksi_khusus(self):
+        product = Product(selling_price=Decimal("1000.00"))
+        product.pk = 17
+        per_product = Discount(scope=Discount.Scope.PRODUCT, product=product, kind=Discount.Kind.AMOUNT, value=Decimal("100"))
+        per_transaction = Discount(scope=Discount.Scope.TRANSACTION, kind=Discount.Kind.PERCENT, value=Decimal("10"))
+        totals = calculate_cart_discounts(
+            [{"product": product, "quantity": 3}], {product.pk: per_product}, per_transaction, Decimal("500")
+        )
+        self.assertEqual(totals["subtotal"], Decimal("3000.00"))
+        self.assertEqual(totals["product_discount"], Decimal("300"))
+        self.assertEqual(totals["transaction_discount"], Decimal("270"))
+        self.assertEqual(totals["special_discount"], Decimal("500"))
+        self.assertEqual(totals["total"], Decimal("1930.00"))
+
+    def test_nominal_produk_tidak_melebihi_harga_jual_per_unit(self):
+        product = Product(selling_price=Decimal("1000.00"))
+        product.pk = 18
+        rule = Discount(scope=Discount.Scope.PRODUCT, product=product, kind=Discount.Kind.AMOUNT, value=Decimal("1200"))
+        totals = calculate_cart_discounts([{"product": product, "quantity": 2}], {product.pk: rule})
+        self.assertEqual(totals["product_discount"], Decimal("2000"))
+        self.assertEqual(totals["total"], Decimal("0.00"))
+
+
+class DiscountSettingsTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-diskon", password="Pass-pemilik-123!")
+        self.cashier = User.objects.create_user(username="kasir-diskon", password="Pass-kasir-123!", role=User.Role.CASHIER)
+        category = Category.objects.create(name="Diskon")
+        self.product = Product.objects.create(sku="DISC-1", name="Produk Diskon", category=category)
+
+    def test_pemilik_dapat_mengatur_diskon_produk_dan_transaksi_dan_audit(self):
+        self.client.force_login(self.owner)
+        response = self.client.post("/pemilik/diskon/", {
+            "scope": Discount.Scope.PRODUCT, "product": self.product.pk,
+            "kind": Discount.Kind.PERCENT, "value": "15", "is_active": "on",
+        })
+        self.assertRedirects(response, "/pemilik/diskon/")
+        product_discount = Discount.objects.get(target_slot=f"product:{self.product.pk}")
+        self.assertEqual(product_discount.value, Decimal("15"))
+        self.client.post("/pemilik/diskon/", {
+            "scope": Discount.Scope.TRANSACTION, "product": "",
+            "kind": Discount.Kind.AMOUNT, "value": "1000", "is_active": "on",
+        })
+        self.assertTrue(Discount.objects.filter(target_slot="transaction", is_active=True).exists())
+        self.assertEqual(ActivityLog.objects.filter(activity="diskon.diatur").count(), 2)
+
+    def test_kasir_tidak_dapat_mengatur_diskon(self):
+        self.client.force_login(self.cashier)
+        self.assertEqual(self.client.get("/pemilik/diskon/").status_code, 403)
+
+
+class SpecialDiscountPinTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-pin", password="Pass-pemilik-123!")
+        self.owner.set_owner_pin("654321")
+        self.owner.save(update_fields=("owner_pin_hash",))
+        self.cashier = User.objects.create_user(username="kasir-pin", password="Pass-kasir-123!", role=User.Role.CASHIER)
+
+    def test_lima_pin_salah_mengunci_akun_login_dan_penjualan_tetap_bisa_dilanjutkan(self):
+        for attempt in range(1, 6):
+            status, _ = verify_special_discount_pin(login_user_id=self.cashier.pk, pin="000000")
+            self.assertEqual(status, "locked" if attempt == 5 else "invalid")
+        locked_user = User.objects.get(pk=self.cashier.pk)
+        self.assertEqual(locked_user.discount_pin_failed_attempts, 5)
+        self.assertIsNotNone(locked_user.discount_pin_locked_until)
+
+        open_cash_session(opening_balance=Decimal("10000"), user=self.cashier)
+        category = Category.objects.create(name="Produk Tanpa PIN")
+        product = Product.objects.create(sku="PIN-1", name="Produk", category=category, selling_price=Decimal("1000"))
+        apply_stock_movement(product_id=product.pk, movement_type=StockMovement.MovementType.OPENING,
+                             quantity=2, reason="Stok uji", user=self.cashier)
+        self.client.force_login(self.cashier)
+        response = self.client.post("/kasir/", {"action": "add", "product_id": product.pk, "quantity": 1})
+        self.assertEqual(response.status_code, 302)
+        status, _ = verify_special_discount_pin(login_user_id=self.cashier.pk, pin="654321")
+        self.assertEqual(status, "locked")
+
+    def test_pin_benar_menghapus_hitung_gagal_dan_kembali_mencatat_nilai_tanpa_pin(self):
+        verify_special_discount_pin(login_user_id=self.cashier.pk, pin="000000")
+        status, owner = verify_special_discount_pin(login_user_id=self.cashier.pk, pin="654321")
+        self.assertEqual(status, "ok")
+        self.assertEqual(owner, self.owner)
+        self.cashier.refresh_from_db()
+        self.assertEqual(self.cashier.discount_pin_failed_attempts, 0)
+        self.assertIsNone(self.cashier.discount_pin_locked_until)
+
+    def test_diskon_khusus_di_hal_kasir_diterapkan_setelah_diskon_otomatis_dan_audit_tanpa_pin(self):
+        open_cash_session(opening_balance=Decimal("10000"), user=self.cashier)
+        category = Category.objects.create(name="Diskon Khusus")
+        product = Product.objects.create(sku="DISC-PIN-1", name="Teh Diskon", category=category,
+                                         selling_price=Decimal("1000.00"))
+        apply_stock_movement(product_id=product.pk, movement_type=StockMovement.MovementType.OPENING,
+                             quantity=3, reason="Stok uji", user=self.cashier)
+        Discount.objects.create(scope=Discount.Scope.PRODUCT, product=product, kind=Discount.Kind.PERCENT,
+                                value=Decimal("10"), is_active=True)
+        Discount.objects.create(scope=Discount.Scope.TRANSACTION, kind=Discount.Kind.PERCENT,
+                                value=Decimal("5"), is_active=True)
+        self.client.force_login(self.cashier)
+        self.client.post("/kasir/", {"action": "add", "product_id": product.pk, "quantity": 2})
+        response = self.client.post("/kasir/", {
+            "action": "special_discount", "amount": "100", "owner_pin": "654321",
+        })
+        self.assertRedirects(response, "/kasir/")
+        response = self.client.get("/kasir/")
+        self.assertContains(response, "Diskon produk")
+        self.assertContains(response, "Diskon transaksi otomatis")
+        self.assertContains(response, "Diskon khusus")
+        self.assertContains(response, "Rp1.610")
+        entry = ActivityLog.objects.get(activity="kasir.diskon_khusus.diterapkan")
+        self.assertEqual(entry.user, self.owner)
+        self.assertNotIn("654321", str(entry.changes))
 
 
 class CashSessionTests(TestCase):

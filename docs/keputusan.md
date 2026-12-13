@@ -12,3 +12,5 @@ Semua butir disetujui pemilik proyek.
 | K-07 | Transaksi tidak boleh dibuat tanpa sesi kasir terbuka. | DIPUTUSKAN |
 | K-08 | QRIS dikonfirmasi manual: kasir mengecek notifikasi di aplikasi toko, lalu menekan "Sudah diterima". | DIPUTUSKAN |
 | K-09 | Tambahkan tabel incomes (pemasukan) dan price_histories (riwayat harga). | DIPUTUSKAN |
+| K-10 | Percobaan PIN diskon khusus dibatasi 5 kali salah dalam 15 menit per akun yang sedang login; setelah itu akun dikunci 15 menit. Penjualan tanpa PIN tetap dapat berjalan. | DIPUTUSKAN |
+| K-11 | Diskon produk nominal berlaku per unit dan dikalikan kuantitas; potongan per unit tidak boleh melebihi harga jual per unit. | DIPUTUSKAN |

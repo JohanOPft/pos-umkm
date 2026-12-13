@@ -1,13 +1,109 @@
 """Business services for inventory changes."""
 
-from datetime import date, datetime
-from decimal import Decimal
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from core.models import CashSession, Product, StockMovement
+from core.models import CashSession, Discount, Product, StockMovement
+
+
+def calculate_discount_amount(base, kind, value):
+    """Calculate and round one configured discount to whole rupiah, capped at its base."""
+    base = max(Decimal("0"), Decimal(base))
+    value = Decimal(value)
+    if kind == Discount.Kind.PERCENT:
+        amount = (base * value / Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    elif kind == Discount.Kind.AMOUNT:
+        amount = value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    else:
+        raise ValidationError("Jenis diskon tidak dikenal.")
+    return min(max(amount, Decimal("0")), base)
+
+
+def calculate_cart_discounts(cart_items, product_discounts, transaction_discount=None, special_amount=Decimal("0")):
+    """Apply product, automatic transaction, then special discounts in that order."""
+    subtotal = Decimal("0.00")
+    product_discount_total = Decimal("0.00")
+    line_results = []
+    for item in cart_items:
+        product = item["product"]
+        quantity = item["quantity"]
+        line_subtotal = product.selling_price * quantity
+        rule = product_discounts.get(product.pk)
+        per_unit_discount = calculate_discount_amount(
+            product.selling_price, rule.kind, rule.value
+        ) if rule else Decimal("0")
+        line_discount = per_unit_discount * quantity
+        subtotal += line_subtotal
+        product_discount_total += line_discount
+        line_results.append({
+            **item,
+            "line_subtotal": line_subtotal,
+            "product_discount": line_discount,
+            "line_total": max(line_subtotal - line_discount, Decimal("0")),
+        })
+
+    after_product_discounts = max(subtotal - product_discount_total, Decimal("0"))
+    transaction_discount_amount = (
+        calculate_discount_amount(after_product_discounts, transaction_discount.kind, transaction_discount.value)
+        if transaction_discount else Decimal("0")
+    )
+    after_automatic_discounts = max(after_product_discounts - transaction_discount_amount, Decimal("0"))
+    special_discount_amount = Decimal(special_amount).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    special_discount_amount = min(max(special_discount_amount, Decimal("0")), after_automatic_discounts)
+    total = max(after_automatic_discounts - special_discount_amount, Decimal("0"))
+    return {
+        "lines": line_results,
+        "subtotal": subtotal,
+        "product_discount": product_discount_total,
+        "transaction_discount": transaction_discount_amount,
+        "special_discount": special_discount_amount,
+        "total": total,
+    }
+
+
+@transaction.atomic
+def verify_special_discount_pin(*, login_user_id, pin):
+    """Check the owner's PIN and rate limit failures for the currently logged-in account."""
+    User = get_user_model()
+    login_user = User.objects.select_for_update().filter(pk=login_user_id).first()
+    if login_user is None:
+        return "invalid", None
+    now = timezone.now()
+    if login_user.discount_pin_locked_until and login_user.discount_pin_locked_until > now:
+        return "locked", None
+
+    if login_user.discount_pin_locked_until and login_user.discount_pin_locked_until <= now:
+        login_user.discount_pin_failed_attempts = 0
+        login_user.discount_pin_window_started_at = None
+        login_user.discount_pin_locked_until = None
+
+    owner = next((candidate for candidate in User.objects.filter(role=User.Role.OWNER).exclude(owner_pin_hash="")
+                  if candidate.check_owner_pin(pin)), None)
+    if owner:
+        login_user.discount_pin_failed_attempts = 0
+        login_user.discount_pin_window_started_at = None
+        login_user.discount_pin_locked_until = None
+        login_user.save(update_fields=("discount_pin_failed_attempts", "discount_pin_window_started_at", "discount_pin_locked_until"))
+        return "ok", owner
+
+    window_start = login_user.discount_pin_window_started_at
+    if window_start is None or now - window_start >= timedelta(minutes=15):
+        login_user.discount_pin_window_started_at = now
+        login_user.discount_pin_failed_attempts = 0
+    login_user.discount_pin_failed_attempts += 1
+    fields = ["discount_pin_failed_attempts", "discount_pin_window_started_at"]
+    status = "invalid"
+    if login_user.discount_pin_failed_attempts >= 5:
+        login_user.discount_pin_locked_until = now + timedelta(minutes=15)
+        fields.append("discount_pin_locked_until")
+        status = "locked"
+    login_user.save(update_fields=fields)
+    return status, None
 
 
 def calculate_expected_cash(opening_balance, cash_sales_net=Decimal("0.00")):

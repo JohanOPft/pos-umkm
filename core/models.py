@@ -40,6 +40,9 @@ class User(AbstractUser):
 
     role = models.CharField(max_length=10, choices=Role.choices, default=Role.OWNER)
     owner_pin_hash = models.CharField(max_length=128, blank=True)
+    discount_pin_failed_attempts = models.PositiveSmallIntegerField(default=0, editable=False)
+    discount_pin_window_started_at = models.DateTimeField(null=True, blank=True, editable=False)
+    discount_pin_locked_until = models.DateTimeField(null=True, blank=True, editable=False)
     can_receive_stock = models.BooleanField(
         default=False,
         verbose_name="Diizinkan melakukan stok masuk",
@@ -218,6 +221,55 @@ class Product(models.Model):
         elif not self.barcode_source:
             self.barcode_source = self.BarcodeSource.MANUFACTURER
         super().save(*args, **kwargs)
+
+
+class Discount(models.Model):
+    class Scope(models.TextChoices):
+        PRODUCT = "product", "Produk"
+        TRANSACTION = "transaction", "Transaksi"
+
+    class Kind(models.TextChoices):
+        AMOUNT = "amount", "Nominal"
+        PERCENT = "percent", "Persentase"
+
+    scope = models.CharField("Berlaku untuk", max_length=12, choices=Scope.choices)
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, null=True, blank=True,
+                                related_name="discounts", verbose_name="Produk")
+    kind = models.CharField("Jenis diskon", max_length=8, choices=Kind.choices)
+    value = models.DecimalField("Nilai diskon", max_digits=14, decimal_places=2)
+    is_active = models.BooleanField("Aktif", default=True)
+    target_slot = models.CharField(max_length=32, unique=True, editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("scope", "product__name", "pk")
+        constraints = [
+            models.CheckConstraint(condition=models.Q(value__gte=0), name="discount_value_nonnegative"),
+            models.CheckConstraint(
+                condition=(~models.Q(kind="percent") | models.Q(value__lte=100)),
+                name="discount_percent_at_most_100",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(scope="product", product__isnull=False)
+                    | models.Q(scope="transaction", product__isnull=True)
+                ),
+                name="discount_scope_matches_product",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.scope == self.Scope.PRODUCT and self.product_id:
+            self.target_slot = f"product:{self.product_id}"
+        elif self.scope == self.Scope.TRANSACTION and self.product_id is None:
+            self.target_slot = "transaction"
+        else:
+            raise ValidationError("Produk diskon harus sesuai dengan cakupan diskon.")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        target = self.product.name if self.product_id else "Transaksi"
+        return f"{target} — {self.get_kind_display()} {self.value}"
 
 
 class PriceHistory(models.Model):

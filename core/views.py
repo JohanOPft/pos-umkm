@@ -1,4 +1,6 @@
 from decimal import Decimal, ROUND_HALF_UP
+
+from django.contrib.auth import get_user_model
 import secrets
 import uuid
 
@@ -14,11 +16,14 @@ from django.utils import timezone
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, CashSession, Category, PriceHistory, Product, StockMovement
+from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
-                           close_cash_session, open_cash_session)
+                           calculate_cart_discounts, close_cash_session, open_cash_session,
+                           verify_special_discount_pin)
 from core.templatetags.rupiah import format_rupiah
+
+User = get_user_model()
 
 
 class CategoryForm(forms.ModelForm):
@@ -173,6 +178,48 @@ class CartItemForm(forms.Form):
         widget=forms.NumberInput(attrs={"class": "form-control form-control-sm", "min": "1", "step": "1"}))
 
 
+class DiscountSettingForm(forms.Form):
+    scope = forms.ChoiceField(label="Berlaku untuk", choices=Discount.Scope.choices,
+                              widget=forms.Select(attrs={"class": "form-select", "id": "discount-scope"}))
+    product = forms.ModelChoiceField(label="Produk", required=False, queryset=Product.objects.none(),
+                                     widget=forms.Select(attrs={"class": "form-select", "id": "discount-product"}))
+    kind = forms.ChoiceField(label="Jenis diskon", choices=Discount.Kind.choices,
+                             widget=forms.Select(attrs={"class": "form-select"}))
+    value = forms.DecimalField(label="Nilai", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+                               widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+    is_active = forms.BooleanField(label="Diskon aktif", required=False, initial=True,
+                                   widget=forms.CheckboxInput(attrs={"class": "form-check-input"}))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["product"].queryset = Product.objects.filter(is_archived=False).order_by("name", "pk")
+
+    def clean(self):
+        cleaned = super().clean()
+        scope = cleaned.get("scope")
+        product = cleaned.get("product")
+        if scope == Discount.Scope.PRODUCT and not product:
+            self.add_error("product", "Pilih produk untuk diskon produk.")
+        if scope == Discount.Scope.TRANSACTION and product:
+            self.add_error("product", "Diskon transaksi tidak terkait dengan produk.")
+        if cleaned.get("kind") == Discount.Kind.PERCENT and cleaned.get("value", Decimal("0")) > 100:
+            self.add_error("value", "Persentase diskon maksimal 100%.")
+        return cleaned
+
+
+class SpecialDiscountForm(forms.Form):
+    amount = forms.DecimalField(label="Diskon khusus nominal", min_value=Decimal("0"), max_digits=14, decimal_places=2,
+                                widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
+    owner_pin = forms.CharField(label="PIN Pemilik", max_length=32, required=False,
+                                widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "off"}))
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("amount", Decimal("0")) > 0 and not cleaned.get("owner_pin"):
+            self.add_error("owner_pin", "PIN Pemilik wajib diisi untuk diskon khusus.")
+        return cleaned
+
+
 @login_required
 def beranda(request):
     return render(request, "core/beranda.html")
@@ -198,6 +245,37 @@ class AuditLogoutView(LogoutView):
 def activity_log(request):
     entries = ActivityLog.objects.select_related("user").all()[:200]
     return render(request, "core/activity_log.html", {"activity_logs": entries})
+
+
+@owner_required
+def discount_settings(request):
+    form = DiscountSettingForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        values = form.cleaned_data
+        product = values["product"] if values["scope"] == Discount.Scope.PRODUCT else None
+        target_slot = f"product:{product.pk}" if product else "transaction"
+        with transaction.atomic():
+            discount, created = Discount.objects.select_for_update().get_or_create(
+                target_slot=target_slot,
+                defaults={"scope": values["scope"], "product": product, "kind": values["kind"],
+                          "value": values["value"], "is_active": values["is_active"]},
+            )
+            if not created:
+                discount.scope = values["scope"]
+                discount.product = product
+                discount.kind = values["kind"]
+                discount.value = values["value"]
+                discount.is_active = values["is_active"]
+                discount.save()
+            log_activity(
+                user=request.user, activity="diskon.diatur", object_type="diskon", object_id=discount.pk,
+                changes={"cakupan": discount.get_scope_display(), "produk": product.name if product else None,
+                         "jenis": discount.get_kind_display(), "nilai": str(discount.value), "aktif": discount.is_active},
+            )
+        messages.success(request, "Pengaturan diskon berhasil disimpan.")
+        return redirect("discount_settings")
+    discounts = Discount.objects.select_related("product").all()
+    return render(request, "core/discount_settings.html", {"form": form, "discounts": discounts})
 
 
 @owner_or_cashier_required
@@ -241,6 +319,7 @@ def point_of_sale(request):
     query = ""
     results = Product.objects.none()
     form = None
+    special_form = None
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "search":
@@ -298,6 +377,46 @@ def point_of_sale(request):
             request.session[cart_key] = cart
             request.session.modified = True
             return redirect("point_of_sale")
+        elif action == "special_discount":
+            special_form = SpecialDiscountForm(request.POST)
+            if special_form.is_valid():
+                amount = special_form.cleaned_data["amount"]
+                if amount == 0:
+                    request.session.pop("diskon_khusus", None)
+                    request.session.pop("diskon_khusus_pemilik", None)
+                    request.session.modified = True
+                    messages.success(request, "Diskon khusus dihapus.")
+                    return redirect("point_of_sale")
+                if not cart:
+                    messages.error(request, "Tambahkan produk sebelum memberi diskon khusus.")
+                else:
+                    status, approving_owner = verify_special_discount_pin(
+                        login_user_id=request.user.pk, pin=special_form.cleaned_data["owner_pin"]
+                    )
+                    if status == "ok":
+                        request.session["diskon_khusus"] = str(amount)
+                        request.session["diskon_khusus_pemilik"] = approving_owner.pk
+                        request.session.modified = True
+                        log_activity(
+                            user=approving_owner, activity="kasir.diskon_khusus.diterapkan",
+                            object_type="diskon_khusus", object_id=active_session.pk,
+                            changes={"nominal": str(amount), "operator": request.user.username},
+                        )
+                        messages.success(request, "Diskon khusus disetujui dan diterapkan.")
+                        return redirect("point_of_sale")
+                    if status == "locked":
+                        log_activity(user=request.user, activity="kasir.diskon_khusus.akun_dikunci",
+                                     object_type="diskon_khusus", object_id=request.user.pk,
+                                     changes={"percobaan_gagal": 5, "durasi_kunci_menit": 15})
+                        messages.error(request, "Akun dikunci 15 menit karena terlalu banyak percobaan PIN yang salah.")
+                    else:
+                        request.user.refresh_from_db(fields=("discount_pin_failed_attempts",))
+                        log_activity(user=request.user, activity="kasir.diskon_khusus.pin_gagal",
+                                     object_type="diskon_khusus", object_id=request.user.pk,
+                                     changes={"percobaan_gagal": request.user.discount_pin_failed_attempts})
+                        messages.error(request, "PIN Pemilik salah. Diskon khusus tidak diterapkan; keranjang tetap dapat dilanjutkan.")
+            else:
+                messages.error(request, "Periksa nominal diskon dan PIN Pemilik.")
         elif action == "clear_search":
             return redirect("point_of_sale")
     elif request.method == "GET":
@@ -308,7 +427,6 @@ def point_of_sale(request):
             ).select_related("category").order_by("name", "pk")[:30]
 
     items = []
-    subtotal = Decimal("0.00")
     current_products = Product.objects.filter(pk__in=cart.keys(), is_archived=False).select_related("category")
     valid_cart = {}
     for product in current_products:
@@ -319,16 +437,29 @@ def point_of_sale(request):
             messages.error(request, f"Stok {product.name} berubah. Sesuaikan jumlah keranjang dengan stok tersedia.")
             continue
         valid_cart[str(product.pk)] = quantity
-        line_subtotal = product.selling_price * quantity
-        subtotal += line_subtotal
-        items.append({"product": product, "quantity": quantity, "line_subtotal": line_subtotal,
+        items.append({"product": product, "quantity": quantity,
                       "form": CartItemForm(initial={"product_id": product.pk, "quantity": quantity})})
     if valid_cart != cart:
         request.session[cart_key] = valid_cart
         request.session.modified = True
+    if not valid_cart:
+        request.session.pop("diskon_khusus", None)
+        request.session.pop("diskon_khusus_pemilik", None)
+    active_discounts = Discount.objects.filter(is_active=True).select_related("product")
+    product_discounts = {rule.product_id: rule for rule in active_discounts if rule.scope == Discount.Scope.PRODUCT}
+    transaction_discount = next((rule for rule in active_discounts if rule.scope == Discount.Scope.TRANSACTION), None)
+    breakdown = calculate_cart_discounts(
+        items, product_discounts, transaction_discount,
+        request.session.get("diskon_khusus", Decimal("0")),
+    )
+    for line, calculated in zip(items, breakdown["lines"]):
+        line.update({key: calculated[key] for key in ("line_subtotal", "product_discount", "line_total")})
+    special_form = special_form or SpecialDiscountForm(initial={"amount": request.session.get("diskon_khusus", "")})
+    approving_owner = User.objects.filter(pk=request.session.get("diskon_khusus_pemilik"), role=User.Role.OWNER).first()
     return render(request, "core/point_of_sale.html", {
-        "results": results, "query": query, "items": items, "subtotal": subtotal, "active_session": active_session,
-        "form": form,
+        "results": results, "query": query, "items": items, "subtotal": breakdown["subtotal"],
+        "discount_breakdown": breakdown, "active_session": active_session,
+        "form": form, "special_form": special_form, "approving_owner": approving_owner,
     })
 
 
