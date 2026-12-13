@@ -1,9 +1,11 @@
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError
+from decimal import Decimal
+from django.db import IntegrityError, transaction
+from unittest.mock import patch
 from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
-from core.models import ActivityLog, Category
+from core.models import ActivityLog, Category, PriceHistory, Product
 
 User = get_user_model()
 
@@ -175,6 +177,186 @@ class CategoryManagementTests(TestCase):
         self.assertEqual(self.client.post(f"/pemilik/kategori/{category.pk}/arsip/").status_code, 403)
         category.refresh_from_db()
         self.assertFalse(category.is_archived)
+
+
+class ProductManagementTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-produk", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Minuman Produk")
+        self.client.force_login(self.owner)
+
+    def _product_payload(self, **overrides):
+        data = {
+            "sku": "MIN-001", "barcode": "8991234567890", "name": "Air Mineral",
+            "category": self.category.pk, "unit": "botol", "purchase_price": "1500.00",
+            "selling_price": "2500.00", "minimum_stock": "5",
+        }
+        data.update(overrides)
+        return data
+
+    def test_pemilik_dapat_menambah_melihat_mengubah_dan_mencatat_produk(self):
+        response = self.client.post("/pemilik/produk/tambah/", self._product_payload())
+        self.assertRedirects(response, "/pemilik/produk/")
+        product = Product.objects.get(sku="MIN-001")
+        self.assertEqual(product.stock, 0)
+        self.assertEqual(str(product.average_cost), "0.00")
+        self.assertEqual(ActivityLog.objects.get().activity, "produk.ditambahkan")
+
+        response = self.client.get("/pemilik/produk/")
+        self.assertContains(response, "Air Mineral")
+        self.assertContains(response, "8991234567890")
+
+        response = self.client.post(
+            f"/pemilik/produk/{product.pk}/ubah/",
+            self._product_payload(name="Air Mineral Dingin", purchase_price="1600.00", stock="99", average_cost="999"),
+        )
+        self.assertRedirects(response, "/pemilik/produk/")
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Air Mineral Dingin")
+        self.assertEqual(product.purchase_price, Decimal("1600.00"))
+        self.assertEqual(product.stock, 0)
+        self.assertEqual(product.average_cost, Decimal("0.00"))
+        self.assertEqual(ActivityLog.objects.filter(object_type="produk").count(), 2)
+
+    def test_sku_barcode_dan_harga_divalidasi(self):
+        Product.objects.create(sku="MIN-001", barcode="123", name="Awal", category=self.category)
+        response = self.client.post("/pemilik/produk/tambah/", self._product_payload(sku="min-001"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "SKU sudah digunakan.")
+
+        response = self.client.post("/pemilik/produk/tambah/", self._product_payload(sku="MIN-002", barcode="123"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Barcode sudah digunakan.")
+
+        response = self.client.post("/pemilik/produk/tambah/", self._product_payload(sku="MIN-003", barcode="", selling_price="-1"))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].has_error("selling_price"))
+        self.assertEqual(Product.objects.count(), 1)
+
+    def test_barcode_boleh_kosong_dan_duplikasi_sku_ditangani_database(self):
+        first = Product.objects.create(sku="S-1", barcode=None, name="A", category=self.category)
+        second = Product.objects.create(sku="S-2", barcode=None, name="B", category=self.category)
+        self.assertNotEqual(first.pk, second.pk)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Product.objects.create(sku="S-1", name="Duplikat", category=self.category)
+
+    def test_arsipkan_dan_aktifkan_kembali_tanpa_menghapus_dengan_log(self):
+        product = Product.objects.create(sku="MIN-004", name="Teh", category=self.category)
+        response = self.client.post(f"/pemilik/produk/{product.pk}/arsip/")
+        self.assertRedirects(response, "/pemilik/produk/")
+        product.refresh_from_db()
+        self.assertTrue(product.is_archived)
+        self.assertTrue(Product.objects.filter(pk=product.pk).exists())
+        self.assertEqual(ActivityLog.objects.get().activity, "produk.diarsipkan")
+
+        response = self.client.post(f"/pemilik/produk/{product.pk}/aktifkan/")
+        self.assertRedirects(response, "/pemilik/produk/")
+        product.refresh_from_db()
+        self.assertFalse(product.is_archived)
+        self.assertEqual(ActivityLog.objects.count(), 2)
+
+
+class PriceHistoryTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-riwayat", password="Pass-pemilik-123!")
+        self.category = Category.objects.create(name="Kategori Riwayat")
+        self.client.force_login(self.owner)
+
+    def _payload(self, **overrides):
+        data = {
+            "sku": "HIST-001", "barcode": "", "name": "Produk Riwayat",
+            "category": self.category.pk, "unit": "pcs", "purchase_price": "1000.00",
+            "selling_price": "1500.00", "minimum_stock": "0",
+        }
+        data.update(overrides)
+        return data
+
+    def test_produk_baru_mencatat_harga_awal_dan_edit_hanya_mencatat_harga_berubah(self):
+        self.client.post("/pemilik/produk/tambah/", self._payload())
+        product = Product.objects.get(sku="HIST-001")
+        initial = list(PriceHistory.objects.filter(product=product).order_by("price_kind"))
+        self.assertEqual(len(initial), 2)
+        purchase = next(entry for entry in initial if entry.price_kind == PriceHistory.PriceKind.PURCHASE)
+        selling = next(entry for entry in initial if entry.price_kind == PriceHistory.PriceKind.SELLING)
+        self.assertIsNone(purchase.old_price)
+        self.assertEqual(purchase.new_price, Decimal("1000.00"))
+        self.assertIsNone(selling.old_price)
+        self.assertEqual(selling.new_price, Decimal("1500.00"))
+        self.assertEqual(purchase.user, self.owner)
+        self.assertEqual(purchase.actor_username, self.owner.username)
+        self.assertIsNotNone(purchase.changed_at)
+
+        self.client.post(
+            f"/pemilik/produk/{product.pk}/ubah/",
+            self._payload(name="Nama berubah saja"),
+        )
+        self.assertEqual(PriceHistory.objects.filter(product=product).count(), 2)
+
+        self.client.post(
+            f"/pemilik/produk/{product.pk}/ubah/",
+            self._payload(name="Nama berubah lagi", purchase_price="1100.00"),
+        )
+        self.assertEqual(PriceHistory.objects.filter(product=product).count(), 3)
+        changed = PriceHistory.objects.get(product=product, price_kind=PriceHistory.PriceKind.PURCHASE,
+                                           old_price=Decimal("1000.00"))
+        self.assertEqual(changed.new_price, Decimal("1100.00"))
+        self.assertEqual(changed.user, self.owner)
+
+        self.client.post(
+            f"/pemilik/produk/{product.pk}/ubah/",
+            self._payload(name="Harga jual berubah", purchase_price="1100.00", selling_price="1600.00"),
+        )
+        self.assertEqual(PriceHistory.objects.filter(product=product).count(), 4)
+        self.assertTrue(PriceHistory.objects.filter(
+            product=product, price_kind=PriceHistory.PriceKind.SELLING,
+            old_price=Decimal("1500.00"), new_price=Decimal("1600.00"),
+        ).exists())
+
+    def test_histori_produk_dan_perubahan_harga_disimpan_atomik(self):
+        self.client.post("/pemilik/produk/tambah/", self._payload())
+        product = Product.objects.get(sku="HIST-001")
+        with patch("core.views.PriceHistory.objects.bulk_create", side_effect=RuntimeError("gagal menulis histori")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/pemilik/produk/{product.pk}/ubah/",
+                    self._payload(purchase_price="1200.00"),
+                )
+        product.refresh_from_db()
+        self.assertEqual(product.purchase_price, Decimal("1000.00"))
+        self.assertEqual(PriceHistory.objects.filter(product=product).count(), 2)
+
+    def test_hanya_pemilik_dapat_melihat_histori_dan_tidak_ada_mutasi_via_halaman(self):
+        self.client.post("/pemilik/produk/tambah/", self._payload())
+        product = Product.objects.get(sku="HIST-001")
+        url = f"/pemilik/produk/{product.pk}/riwayat-harga/"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Harga beli")
+        self.assertContains(response, self.owner.username)
+        self.assertContains(response, "Harga jual")
+        count = PriceHistory.objects.filter(product=product).count()
+        self.assertEqual(self.client.post(url).status_code, 200)
+        self.assertEqual(PriceHistory.objects.filter(product=product).count(), count)
+
+        cashier = User.objects.create_user(
+            username="kasir-riwayat", password="Pass-kasir-123!", role=User.Role.CASHIER
+        )
+        self.client.force_login(cashier)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.client.post(url).status_code, 403)
+
+    def test_kasir_ditolak_mengelola_produk(self):
+        cashier = User.objects.create_user(
+            username="kasir-produk", password="Pass-kasir-123!", role=User.Role.CASHIER
+        )
+        product = Product.objects.create(sku="MIN-005", name="Susu", category=self.category)
+        self.client.force_login(cashier)
+        self.assertEqual(self.client.get("/pemilik/produk/").status_code, 403)
+        self.assertEqual(self.client.post(f"/pemilik/produk/{product.pk}/arsip/").status_code, 403)
+        self.assertEqual(self.client.post(f"/pemilik/produk/{product.pk}/aktifkan/").status_code, 403)
+        product.refresh_from_db()
+        self.assertFalse(product.is_archived)
 
 
 @override_settings(ROOT_URLCONF="core.tests_urls")

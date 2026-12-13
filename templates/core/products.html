@@ -1,0 +1,33 @@
+{% extends "core/layout.html" %}
+{% block title %}Produk | POS UMKM{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div><h1 class="h3 mb-1">Produk</h1><p class="text-secondary mb-0">Kelola informasi dan status produk.</p></div>
+  <a class="btn btn-primary" href="{% url 'product_create' %}">Tambah produk</a>
+</div>
+<div class="card shadow-sm"><div class="table-responsive"><table class="table table-striped align-middle mb-0">
+  <thead><tr><th>Produk</th><th>SKU / Barcode</th><th>Kategori</th><th class="text-end">Harga beli</th><th class="text-end">Harga jual</th><th class="text-end">Stok</th><th>Status</th><th class="text-end">Aksi</th></tr></thead>
+  <tbody>
+    {% for product in products %}
+    <tr>
+      <td>{{ product.name }}<div class="small text-secondary">{{ product.unit }} · minimum {{ product.minimum_stock }}</div></td>
+      <td>{{ product.sku }}<div class="small text-secondary">{{ product.barcode|default:"—" }}</div></td>
+      <td>{{ product.category.name }}</td>
+      <td class="text-end">Rp{{ product.purchase_price|floatformat:2 }}</td>
+      <td class="text-end">Rp{{ product.selling_price|floatformat:2 }}</td>
+      <td class="text-end">{{ product.stock }}<div class="small text-secondary">HPP Rp{{ product.average_cost|floatformat:2 }}</div></td>
+      <td>{% if product.is_archived %}<span class="badge text-bg-secondary">Diarsipkan</span>{% else %}<span class="badge text-bg-success">Aktif</span>{% endif %}</td>
+      <td class="text-end text-nowrap">
+        <a class="btn btn-sm btn-outline-dark" href="{% url 'product_price_history' product.pk %}">Riwayat harga</a>
+        <a class="btn btn-sm btn-outline-primary" href="{% url 'product_edit' product.pk %}">Ubah</a>
+        {% if product.is_archived %}
+        <form class="d-inline" method="post" action="{% url 'product_activate' product.pk %}">{% csrf_token %}<button class="btn btn-sm btn-outline-success" type="submit">Aktifkan lagi</button></form>
+        {% else %}
+        <form class="d-inline" method="post" action="{% url 'product_archive' product.pk %}">{% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit" onclick="return confirm('Arsipkan produk {{ product.name|escapejs }}?')">Arsipkan</button></form>
+        {% endif %}
+      </td>
+    </tr>
+    {% empty %}<tr><td colspan="8" class="text-center text-secondary py-4">Belum ada produk.</td></tr>{% endfor %}
+  </tbody>
+</table></div></div>
+{% endblock %}

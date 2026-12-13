@@ -119,3 +119,60 @@ class Category(models.Model):
         self.name = self.name.strip()
         self.name_key = self.name.casefold()
         super().save(*args, **kwargs)
+
+
+class Product(models.Model):
+    sku = models.CharField("SKU", max_length=64, unique=True)
+    sku_key = models.CharField(max_length=192, unique=True, editable=False)
+    barcode = models.CharField("Barcode", max_length=100, unique=True, null=True, blank=True)
+    name = models.CharField("Nama produk", max_length=150)
+    category = models.ForeignKey(Category, verbose_name="Kategori", on_delete=models.PROTECT,
+                                 related_name="products")
+    unit = models.CharField("Satuan", max_length=30, default="pcs")
+    purchase_price = models.DecimalField("Harga beli", max_digits=14, decimal_places=2, default=0)
+    selling_price = models.DecimalField("Harga jual", max_digits=14, decimal_places=2, default=0)
+    average_cost = models.DecimalField("HPP rata-rata", max_digits=14, decimal_places=2, default=0, editable=False)
+    stock = models.PositiveIntegerField("Stok", default=0, editable=False)
+    minimum_stock = models.PositiveIntegerField("Stok minimum", default=0)
+    is_archived = models.BooleanField("Diarsipkan", default=False)
+
+    class Meta:
+        ordering = ("name", "pk")
+        verbose_name = "produk"
+        verbose_name_plural = "produk"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(purchase_price__gte=0), name="product_purchase_price_nonnegative"),
+            models.CheckConstraint(condition=models.Q(selling_price__gte=0), name="product_selling_price_nonnegative"),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.sku})"
+
+    def save(self, *args, **kwargs):
+        self.sku = self.sku.strip()
+        self.sku_key = self.sku.casefold()
+        self.barcode = self.barcode.strip() or None if self.barcode is not None else None
+        super().save(*args, **kwargs)
+
+
+class PriceHistory(models.Model):
+    class PriceKind(models.TextChoices):
+        PURCHASE = "purchase", "Harga beli"
+        SELLING = "selling", "Harga jual"
+
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="price_histories")
+    price_kind = models.CharField("Jenis harga", max_length=10, choices=PriceKind.choices)
+    changed_at = models.DateTimeField("Waktu perubahan", auto_now_add=True, db_index=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                             related_name="price_history_entries")
+    actor_username = models.CharField("Pengguna", max_length=150, blank=True)
+    old_price = models.DecimalField("Harga lama", max_digits=14, decimal_places=2, null=True, blank=True)
+    new_price = models.DecimalField("Harga baru", max_digits=14, decimal_places=2)
+
+    class Meta:
+        ordering = ("-changed_at", "-pk")
+        verbose_name = "riwayat harga"
+        verbose_name_plural = "riwayat harga"
+
+    def __str__(self):
+        return f"{self.product} — {self.get_price_kind_display()} — {self.changed_at:%Y-%m-%d %H:%M:%S}"

@@ -13,6 +13,7 @@
       <div class="ms-auto">
         {% if request.user.is_authenticated %}
           {% if request.user.role == "owner" %}
+            <a class="btn btn-outline-light btn-sm me-2" href="{% url 'product_list' %}">Produk</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'category_list' %}">Kategori</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'activity_log' %}">Log aktivitas</a>
           {% endif %}
