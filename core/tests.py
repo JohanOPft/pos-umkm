@@ -11,8 +11,18 @@ from core.barcodes import code39_svg
 from core.models import ActivityLog, CashSession, Category, PriceHistory, Product, StockMovement
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_expected_cash, open_cash_session)
+from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal
 
 User = get_user_model()
+
+
+class RupiahFormattingTests(SimpleTestCase):
+    def test_nominal_rupiah_dibulatkan_dan_diberi_pemisah_ribuan(self):
+        self.assertEqual(format_rupiah(Decimal("100000.49")), "100.000")
+        self.assertEqual(format_rupiah(Decimal("100000.50")), "100.001")
+
+    def test_desimal_hpp_tetap_ditampilkan(self):
+        self.assertEqual(format_rupiah_decimal(Decimal("100000.20")), "100.000,20")
 
 
 class CashSessionTests(TestCase):
@@ -35,7 +45,7 @@ class CashSessionTests(TestCase):
         self.assertEqual(session.difference, Decimal("25000.00"))
         self.assertFalse(session.is_open)
         self.assertEqual(ActivityLog.objects.filter(activity="kasir.ditutup").count(), 1)
-        self.assertContains(self.client.get("/kasir/sesi/"), "25000,00")
+        self.assertContains(self.client.get("/kasir/sesi/"), "Rp25.000")
 
     def test_satu_sesi_terbuka_dibatasi_di_database(self):
         from django.db import IntegrityError, transaction
@@ -52,6 +62,71 @@ class CashSessionTests(TestCase):
 
     def test_perhitungan_saldo_menerima_tunai_bersih_tanpa_qris(self):
         self.assertEqual(calculate_expected_cash(Decimal("50000"), Decimal("12500")), Decimal("62500"))
+
+
+class PointOfSaleCartTests(TestCase):
+    def setUp(self):
+        self.cashier = User.objects.create_user(username="kasir-cart", password="Pass-kasir-123!", role=User.Role.CASHIER)
+        self.category = Category.objects.create(name="Minuman Kasir")
+        self.product = Product.objects.create(sku="MINUM-1", barcode="8990001", name="Teh Botol", category=self.category,
+                                              selling_price=Decimal("12500.00"))
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+                             quantity=3, reason="Stok uji", user=self.cashier)
+
+    def open_register(self):
+        open_cash_session(opening_balance=Decimal("50000"), user=self.cashier)
+        self.client.force_login(self.cashier)
+
+    def test_kasir_mewajibkan_sesi_terbuka(self):
+        self.client.force_login(self.cashier)
+        response = self.client.get("/kasir/")
+        self.assertRedirects(response, "/kasir/sesi/")
+
+    def test_cari_nama_sku_dan_barcode_menampilkan_info_server(self):
+        self.open_register()
+        for query in ("Teh Botol", "MINUM-1", "8990001"):
+            response = self.client.get("/kasir/", {"q": query})
+            self.assertContains(response, "Teh Botol")
+            self.assertContains(response, "Rp12.500")
+            self.assertContains(response, "Minuman Kasir")
+
+    def test_enter_scan_barcode_menambahkan_satu_barang_dengan_harga_server(self):
+        self.open_register()
+        response = self.client.post("/kasir/", {"action": "search", "q": "8990001", "price": "1"})
+        self.assertRedirects(response, "/kasir/")
+        response = self.client.get("/kasir/")
+        self.assertContains(response, "Teh Botol")
+        self.assertContains(response, "Rp12.500")
+        self.assertEqual(self.client.session["keranjang_kasir"][str(self.product.pk)], 1)
+
+    def test_tambah_ubah_hapus_dan_stok_divalidasi_di_backend(self):
+        self.open_register()
+        response = self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 2, "price": "1"})
+        self.assertRedirects(response, "/kasir/")
+        self.assertEqual(self.client.session["keranjang_kasir"][str(self.product.pk)], 2)
+        response = self.client.post("/kasir/", {"action": "update", "product_id": self.product.pk, "quantity": 4})
+        self.assertEqual(self.client.session["keranjang_kasir"][str(self.product.pk)], 2)
+        self.assertContains(response, "Stok Teh Botol tidak mencukupi")
+        response = self.client.post("/kasir/", {"action": "update", "product_id": self.product.pk, "quantity": 3})
+        self.assertRedirects(response, "/kasir/")
+        response = self.client.get("/kasir/")
+        self.assertContains(response, "Rp37.500")
+        self.client.post("/kasir/", {"action": "remove", "product_id": self.product.pk})
+        self.assertEqual(self.client.session["keranjang_kasir"], {})
+
+    def test_produk_arsip_tidak_dapat_dicari_atau_ditambahkan(self):
+        self.open_register()
+        Product.objects.filter(pk=self.product.pk).update(is_archived=True)
+        response = self.client.get("/kasir/", {"q": "8990001"})
+        self.assertNotContains(response, "Teh Botol")
+        response = self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        self.assertContains(response, "tidak ditemukan atau sudah diarsipkan")
+        self.assertNotIn("keranjang_kasir", self.client.session)
+
+    def test_barcode_tidak_ditemukan_memberi_pesan(self):
+        self.open_register()
+        response = self.client.post("/kasir/", {"action": "search", "q": "0000000"})
+        self.assertContains(response, "Produk tidak ditemukan")
 
 
 class HalamanBerandaTests(TestCase):

@@ -1,4 +1,5 @@
 {% extends "core/layout.html" %}
+{% load rupiah %}
 {% block title %}{{ heading }} | POS UMKM{% endblock %}
 {% block content %}
 <div class="row justify-content-center"><div class="col-lg-8">
@@ -16,7 +17,7 @@
         </div>
         {% endfor %}
       </div>
-      {% if product %}<p class="form-text mt-3 mb-0">Stok saat ini: {{ product.stock }} · HPP rata-rata: Rp{{ product.average_cost|floatformat:2 }}. Nilai ini dikelola melalui pergerakan stok.</p>{% endif %}
+      {% if product %}<p class="form-text mt-3 mb-0">Stok saat ini: {{ product.stock }} · HPP rata-rata: Rp{{ product.average_cost|rupiah_decimal }}. Nilai ini dikelola melalui pergerakan stok.</p>{% endif %}
       <div class="d-flex gap-2 mt-4"><button class="btn btn-primary" type="submit">Simpan</button><a class="btn btn-outline-secondary" href="{% url 'product_list' %}">Batal</a></div>
     </form>
   </div></div>

@@ -18,6 +18,7 @@ from core.models import ActivityLog, CashSession, Category, PriceHistory, Produc
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
                            close_cash_session, open_cash_session)
+from core.templatetags.rupiah import format_rupiah
 
 
 class CategoryForm(forms.ModelForm):
@@ -166,6 +167,12 @@ class CashSessionCloseForm(forms.Form):
         widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01"}))
 
 
+class CartItemForm(forms.Form):
+    product_id = forms.IntegerField(min_value=1, widget=forms.HiddenInput())
+    quantity = forms.IntegerField(label="Jumlah", min_value=1,
+        widget=forms.NumberInput(attrs={"class": "form-control form-control-sm", "min": "1", "step": "1"}))
+
+
 @login_required
 def beranda(request):
     return render(request, "core/beranda.html")
@@ -214,12 +221,131 @@ def cash_session(request):
             session = close_cash_session(session_id=session.pk, physical_cash=form.cleaned_data["physical_cash"], user=request.user)
             log_activity(user=request.user, activity="kasir.ditutup", object_type="sesi_kasir", object_id=session.pk,
                          changes={"saldo_seharusnya": str(session.expected_balance), "uang_fisik": str(session.physical_cash), "selisih": str(session.difference)})
-            messages.success(request, f"Sesi ditutup. Selisih kas: Rp {session.difference}.")
+            messages.success(request, f"Sesi ditutup. Selisih kas: Rp{format_rupiah(session.difference)}.")
             return redirect("cash_session")
     else:
         form = CashSessionCloseForm() if session else CashSessionOpenForm()
     last_closed = None if session else CashSession.objects.filter(closed_at__isnull=False).first()
     return render(request, "core/cash_session.html", {"session": session, "last_closed": last_closed, "form": form})
+
+
+@owner_or_cashier_required
+def point_of_sale(request):
+    active_session = CashSession.objects.filter(closed_at__isnull=True).first()
+    if active_session is None:
+        messages.error(request, "Buka sesi kasir sebelum menggunakan halaman kasir.")
+        return redirect("cash_session")
+
+    cart_key = "keranjang_kasir"
+    cart = request.session.get(cart_key, {})
+    query = ""
+    results = Product.objects.none()
+    form = None
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "search":
+            query = request.POST.get("q", "").strip()
+            if query:
+                exact_barcode = Product.objects.filter(barcode=query, is_archived=False).first()
+                if exact_barcode:
+                    cart, error = _change_cart_quantity(cart, exact_barcode.pk, 1)
+                    if error:
+                        messages.error(request, error)
+                    else:
+                        request.session[cart_key] = cart
+                        request.session.modified = True
+                        messages.success(request, f"{exact_barcode.name} ditambahkan ke keranjang.")
+                        return redirect("point_of_sale")
+                else:
+                    results = Product.objects.filter(is_archived=False).filter(
+                        Q(name__icontains=query) | Q(sku__icontains=query) | Q(barcode__icontains=query)
+                    ).select_related("category").order_by("name", "pk")[:30]
+                    if not results.exists():
+                        messages.warning(request, "Produk tidak ditemukan. Periksa nama, SKU, atau barcode.")
+        elif action == "add":
+            try:
+                product_id = int(request.POST.get("product_id", ""))
+                amount = int(request.POST.get("quantity", "1"))
+                if amount < 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                messages.error(request, "Jumlah produk harus bilangan bulat positif.")
+            else:
+                cart, error = _change_cart_quantity(cart, product_id, amount)
+                if error:
+                    messages.error(request, error)
+                else:
+                    request.session[cart_key] = cart
+                    request.session.modified = True
+                    messages.success(request, "Produk ditambahkan ke keranjang.")
+                    return redirect("point_of_sale")
+        elif action == "update":
+            form = CartItemForm(request.POST)
+            if form.is_valid():
+                product_id = form.cleaned_data["product_id"]
+                cart, error = _change_cart_quantity(cart, product_id, form.cleaned_data["quantity"], replace=True)
+                if error:
+                    messages.error(request, error)
+                else:
+                    request.session[cart_key] = cart
+                    request.session.modified = True
+                    return redirect("point_of_sale")
+            else:
+                messages.error(request, "Jumlah harus berupa bilangan bulat positif.")
+        elif action == "remove":
+            product_id = str(request.POST.get("product_id", ""))
+            cart.pop(product_id, None)
+            request.session[cart_key] = cart
+            request.session.modified = True
+            return redirect("point_of_sale")
+        elif action == "clear_search":
+            return redirect("point_of_sale")
+    elif request.method == "GET":
+        query = request.GET.get("q", "").strip()
+        if query:
+            results = Product.objects.filter(is_archived=False).filter(
+                Q(name__icontains=query) | Q(sku__icontains=query) | Q(barcode__icontains=query)
+            ).select_related("category").order_by("name", "pk")[:30]
+
+    items = []
+    subtotal = Decimal("0.00")
+    current_products = Product.objects.filter(pk__in=cart.keys(), is_archived=False).select_related("category")
+    valid_cart = {}
+    for product in current_products:
+        quantity = cart.get(str(product.pk), 0)
+        if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 1:
+            continue
+        if quantity > product.stock:
+            messages.error(request, f"Stok {product.name} berubah. Sesuaikan jumlah keranjang dengan stok tersedia.")
+            continue
+        valid_cart[str(product.pk)] = quantity
+        line_subtotal = product.selling_price * quantity
+        subtotal += line_subtotal
+        items.append({"product": product, "quantity": quantity, "line_subtotal": line_subtotal,
+                      "form": CartItemForm(initial={"product_id": product.pk, "quantity": quantity})})
+    if valid_cart != cart:
+        request.session[cart_key] = valid_cart
+        request.session.modified = True
+    return render(request, "core/point_of_sale.html", {
+        "results": results, "query": query, "items": items, "subtotal": subtotal, "active_session": active_session,
+        "form": form,
+    })
+
+
+def _change_cart_quantity(cart, product_id, quantity, *, replace=False):
+    """Apply a cart quantity change after rechecking active status and stock on the server."""
+    with transaction.atomic():
+        product = Product.objects.select_for_update().filter(pk=product_id, is_archived=False).first()
+        if product is None:
+            return cart, "Produk tidak ditemukan atau sudah diarsipkan dan tidak dapat dijual."
+        current = cart.get(str(product.pk), 0)
+        if not isinstance(current, int) or isinstance(current, bool) or current < 0:
+            current = 0
+        new_quantity = quantity if replace else current + quantity
+        if new_quantity > product.stock:
+            return cart, f"Stok {product.name} tidak mencukupi. Tersedia: {product.stock}."
+        cart[str(product.pk)] = new_quantity
+    return cart, None
 
 
 @owner_required

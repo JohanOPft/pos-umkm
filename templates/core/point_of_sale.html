@@ -1,0 +1,52 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+
+{% block title %}Kasir | POS UMKM{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <div><h1 class="h2 mb-1">Kasir</h1><p class="text-secondary mb-0">Sesi dibuka {{ active_session.opened_at|date:"d M Y H:i" }}</p></div>
+  <span class="badge text-bg-success">Sesi terbuka</span>
+</div>
+{% if messages %}{% for message in messages %}<div class="alert {% if message.tags == 'error' %}alert-danger{% elif message.tags == 'warning' %}alert-warning{% else %}alert-success{% endif %} py-2">{{ message }}</div>{% endfor %}{% endif %}
+
+<form method="post" class="mb-4" autocomplete="off">
+  {% csrf_token %}<input type="hidden" name="action" value="search">
+  <label for="id_q" class="form-label fw-semibold">Cari atau pindai barcode</label>
+  <div class="input-group input-group-lg">
+    <input id="id_q" name="q" value="{{ query }}" class="form-control" placeholder="Nama, SKU, atau pindai barcode lalu Enter" autofocus>
+    <button class="btn btn-primary" type="submit">Cari / Tambah</button>
+  </div>
+  <div class="form-text">Scanner USB berfungsi seperti keyboard: arahkan kursor ke sini, pindai, lalu tekan Enter.</div>
+</form>
+
+{% if query and results %}
+<section class="card mb-4"><div class="card-header fw-semibold">Hasil pencarian</div>
+  <div class="table-responsive"><table class="table table-hover align-middle mb-0">
+    <thead><tr><th>Produk</th><th>SKU / Barcode</th><th>Kategori</th><th class="text-end">Harga</th><th class="text-end">Stok</th><th></th></tr></thead>
+    <tbody>{% for product in results %}<tr>
+      <td>{{ product.name }}</td><td>{{ product.sku }}{% if product.barcode %}<div class="small text-secondary">{{ product.barcode }}</div>{% endif %}</td>
+      <td>{{ product.category.name|default:"—" }}</td><td class="text-end">Rp{{ product.selling_price|rupiah }}</td><td class="text-end">{{ product.stock }}</td>
+      <td class="text-end"><form method="post" class="d-inline">{% csrf_token %}<input type="hidden" name="action" value="add"><input type="hidden" name="product_id" value="{{ product.pk }}"><input type="hidden" name="quantity" value="1"><button class="btn btn-sm btn-outline-primary" {% if product.stock < 1 %}disabled{% endif %}>Tambah</button></form></td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+
+<section class="card"><div class="card-header fw-semibold">Keranjang</div>
+  {% if items %}
+  <div class="table-responsive"><table class="table align-middle mb-0">
+    <thead><tr><th>Produk</th><th class="text-end">Harga</th><th style="width: 190px">Jumlah</th><th class="text-end">Subtotal</th><th></th></tr></thead>
+    <tbody>{% for item in items %}<tr>
+      <td>{{ item.product.name }}<div class="small text-secondary">Stok tersedia: {{ item.product.stock }}</div></td>
+      <td class="text-end">Rp{{ item.product.selling_price|rupiah }}</td>
+      <td><form method="post" class="d-flex gap-2 align-items-center">{% csrf_token %}<input type="hidden" name="action" value="update">{{ item.form.product_id }}{{ item.form.quantity }}<button class="btn btn-sm btn-outline-primary" type="submit">Ubah</button></form></td>
+      <td class="text-end">Rp{{ item.line_subtotal|rupiah }}</td>
+      <td class="text-end"><form method="post">{% csrf_token %}<input type="hidden" name="action" value="remove"><input type="hidden" name="product_id" value="{{ item.product.pk }}"><button class="btn btn-sm btn-outline-danger" type="submit" aria-label="Hapus {{ item.product.name }}">Hapus</button></form></td>
+    </tr>{% endfor %}</tbody>
+    <tfoot><tr class="fw-bold"><td colspan="3" class="text-end">Subtotal</td><td class="text-end">Rp{{ subtotal|rupiah }}</td><td></td></tr></tfoot>
+  </table></div>
+  {% else %}<div class="card-body text-secondary">Keranjang masih kosong. Cari atau pindai produk untuk mulai.</div>{% endif %}
+</section>
+<script>document.addEventListener("DOMContentLoaded", () => { const field = document.getElementById("id_q"); if (field) { field.focus(); field.select(); } });</script>
+{% endblock %}
