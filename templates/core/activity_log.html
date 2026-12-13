@@ -1,0 +1,33 @@
+{% extends "core/layout.html" %}
+
+{% block title %}Log Aktivitas | POS UMKM{% endblock %}
+
+{% block content %}
+<h1 class="h3 mb-4">Log Aktivitas</h1>
+<div class="table-responsive">
+  <table class="table table-striped align-middle">
+    <thead>
+      <tr>
+        <th scope="col">Waktu</th>
+        <th scope="col">Pengguna</th>
+        <th scope="col">Aktivitas</th>
+        <th scope="col">Objek</th>
+        <th scope="col">Perubahan</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in activity_logs %}
+      <tr>
+        <td>{{ entry.created_at|date:"d-m-Y H:i:s" }}</td>
+        <td>{{ entry.actor_username|default:"Sistem" }}</td>
+        <td>{{ entry.activity }}</td>
+        <td>{% if entry.object_type %}{{ entry.object_type }}{% if entry.object_id %} #{{ entry.object_id }}{% endif %}{% else %}—{% endif %}</td>
+        <td>{{ entry.changes|default:"—" }}</td>
+      </tr>
+      {% empty %}
+      <tr><td class="text-secondary" colspan="5">Belum ada aktivitas tercatat.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

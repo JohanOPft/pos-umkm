@@ -2,6 +2,9 @@ from django.contrib.auth import get_user_model
 from django.db import IntegrityError
 from django.test import Client, SimpleTestCase, TestCase, override_settings
 
+from core.audit import log_activity
+from core.models import ActivityLog
+
 User = get_user_model()
 
 
@@ -73,6 +76,56 @@ class UserModelTests(TestCase):
         response = client.post("/keluar/")
         self.assertRedirects(response, "/masuk/")
         self.assertNotIn("_auth_user_id", client.session)
+        entries = ActivityLog.objects.filter(user__username="kasir").order_by("activity")
+        self.assertEqual(list(entries.values_list("activity", flat=True)), ["login", "logout"])
+        self.assertTrue(all(entry.object_type == "sesi" for entry in entries))
+
+    def test_perubahan_pada_sandi_dan_pin_disamarkan_dalam_log(self):
+        owner = User.objects.create_user(username="pemilik", password="KataSandi-pemilik-123!")
+
+        entry = log_activity(
+            user=owner,
+            activity="pengaturan.diubah",
+            object_type="pengaturan",
+            object_id="1",
+            changes={
+                "nama_toko": {"lama": "Toko Lama", "baru": "Toko Baru"},
+                "password": "sandi-rahasia",
+                "pin_pemilik": "pin-rahasia",
+                "detail": [{"current_password": "sandi-lama"}],
+            },
+        )
+
+        self.assertEqual(entry.actor_username, "pemilik")
+        self.assertEqual(entry.object_id, "1")
+        self.assertEqual(entry.changes["password"], "[DIHAPUS]")
+        self.assertEqual(entry.changes["pin_pemilik"], "[DIHAPUS]")
+        self.assertEqual(entry.changes["detail"][0]["current_password"], "[DIHAPUS]")
+        self.assertNotIn("sandi-rahasia", str(entry.changes))
+        self.assertNotIn("pin-rahasia", str(entry.changes))
+
+
+class ActivityLogAccessTests(TestCase):
+    def test_hanya_pemilik_dapat_melihat_log(self):
+        cashier = User.objects.create_user(
+            username="kasir", password="KataSandi-kasir-123!", role=User.Role.CASHIER
+        )
+        self.client.force_login(cashier)
+
+        response = self.client.get("/pemilik/log-aktivitas/")
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_pemilik_dapat_melihat_log(self):
+        owner = User.objects.create_user(username="pemilik", password="KataSandi-pemilik-123!")
+        self.client.force_login(owner)
+        log_activity(user=owner, activity="uji", object_type="sistem")
+
+        response = self.client.get("/pemilik/log-aktivitas/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Log Aktivitas")
+        self.assertContains(response, "pemilik")
 
 
 @override_settings(ROOT_URLCONF="core.tests_urls")

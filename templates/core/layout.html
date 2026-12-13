@@ -12,6 +12,9 @@
       <a class="navbar-brand fw-semibold" href="{% url 'beranda' %}">POS UMKM</a>
       <div class="ms-auto">
         {% if request.user.is_authenticated %}
+          {% if request.user.role == "owner" %}
+            <a class="btn btn-outline-light btn-sm me-2" href="{% url 'activity_log' %}">Log aktivitas</a>
+          {% endif %}
           <span class="navbar-text text-white me-3">{{ request.user.username }}</span>
           <form class="d-inline" method="post" action="{% url 'logout' %}">
             {% csrf_token %}
