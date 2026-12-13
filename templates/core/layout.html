@@ -25,6 +25,7 @@
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'category_list' %}">Kategori</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'activity_log' %}">Log aktivitas</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'discount_settings' %}">Diskon</a>
+            <a class="btn btn-outline-light btn-sm me-2" href="{% url 'store_settings' %}">Identitas toko</a>
           {% endif %}
           <span class="navbar-text text-white me-3">{{ request.user.username }}</span>
           <form class="d-inline" method="post" action="{% url 'logout' %}">

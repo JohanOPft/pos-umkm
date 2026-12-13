@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement
+from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, StoreProfile
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, close_cash_session, open_cash_session,
@@ -262,6 +262,17 @@ class SpecialDiscountForm(forms.Form):
         return cleaned
 
 
+class StoreProfileForm(forms.ModelForm):
+    class Meta:
+        model = StoreProfile
+        fields = ("name", "address", "phone")
+        widgets = {
+            "name": forms.TextInput(attrs={"class": "form-control"}),
+            "address": forms.TextInput(attrs={"class": "form-control"}),
+            "phone": forms.TextInput(attrs={"class": "form-control", "inputmode": "tel"}),
+        }
+
+
 @login_required
 def beranda(request):
     return render(request, "core/beranda.html")
@@ -318,6 +329,17 @@ def discount_settings(request):
         return redirect("discount_settings")
     discounts = Discount.objects.select_related("product").all()
     return render(request, "core/discount_settings.html", {"form": form, "discounts": discounts})
+
+
+@owner_required
+def store_settings(request):
+    profile, _ = StoreProfile.objects.get_or_create(pk=1)
+    form = StoreProfileForm(request.POST or None, instance=profile)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "Identitas toko berhasil disimpan.")
+        return redirect("store_settings")
+    return render(request, "core/store_settings.html", {"form": form})
 
 
 @owner_or_cashier_required
@@ -484,7 +506,7 @@ def point_of_sale(request):
                 request.session.pop("sale_idempotency_key", None)
                 request.session.modified = True
                 messages.success(request, f"Transaksi {sale.number} berhasil disimpan." if created else f"Transaksi {sale.number} sudah diproses.")
-                return redirect("point_of_sale")
+                return redirect("sale_receipt", sale_id=sale.pk)
     elif request.method == "GET":
         query = request.GET.get("q", "").strip()
         if query:
@@ -539,6 +561,20 @@ def point_of_sale(request):
         "sale_idempotency_key": sale_key,
         "checkout_form": checkout_form,
     })
+
+
+@owner_or_cashier_required
+def sale_receipt(request, sale_id):
+    sale = get_object_or_404(
+        Sale.objects.select_related("cashier").prefetch_related("items", "payments"), pk=sale_id
+    )
+    width = request.GET.get("width", "58")
+    if width not in {"58", "80"}:
+        width = "58"
+    received = sum((payment.amount for payment in sale.payments.all()), Decimal("0"))
+    profile, _ = StoreProfile.objects.get_or_create(pk=1)
+    return render(request, "core/receipt.html", {"sale": sale, "receipt_width": width, "received": received,
+                                                   "store_profile": profile})
 
 
 def _change_cart_quantity(cart, product_id, quantity, *, replace=False):

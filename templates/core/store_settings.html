@@ -1,0 +1,14 @@
+{% extends "core/layout.html" %}
+{% block title %}Identitas toko | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">Identitas toko</h1>
+{% if messages %}{% for message in messages %}<div class="alert alert-success">{{ message }}</div>{% endfor %}{% endif %}
+<p class="text-secondary">Informasi ini ditampilkan pada struk penjualan.</p>
+<form method="post" class="card card-body gap-3" autocomplete="off">
+  {% csrf_token %}
+  <div><label class="form-label" for="{{ form.name.id_for_label }}">{{ form.name.label }}</label>{{ form.name }}{{ form.name.errors }}</div>
+  <div><label class="form-label" for="{{ form.address.id_for_label }}">{{ form.address.label }}</label>{{ form.address }}{{ form.address.errors }}</div>
+  <div><label class="form-label" for="{{ form.phone.id_for_label }}">{{ form.phone.label }}</label>{{ form.phone }}{{ form.phone.errors }}</div>
+  <div><button class="btn btn-primary" type="submit">Simpan identitas toko</button></div>
+</form>
+{% endblock %}

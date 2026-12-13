@@ -1,0 +1,83 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+
+{% block title %}Struk {{ sale.number }} | POS UMKM{% endblock %}
+
+{% block content %}
+<div class="receipt-actions d-flex flex-wrap gap-2 mb-3">
+  <a class="btn btn-outline-secondary" href="{% url 'point_of_sale' %}">Kembali ke kasir</a>
+  <a class="btn btn-outline-primary" href="?width=58" {% if receipt_width == "58" %}aria-current="page"{% endif %}>Lebar 58 mm</a>
+  <a class="btn btn-outline-primary" href="?width=80" {% if receipt_width == "80" %}aria-current="page"{% endif %}>Lebar 80 mm</a>
+  <button class="btn btn-success" type="button" onclick="printReceipt()">Cetak struk</button>
+</div>
+<article class="receipt mx-auto" data-width="{{ receipt_width }}">
+  <header class="text-center mb-3">
+    <h1 class="h5 mb-1">{{ store_profile.name }}</h1>
+    {% if store_profile.address %}<div>{{ store_profile.address }}</div>{% endif %}
+    {% if store_profile.phone %}<div>Tel. {{ store_profile.phone }}</div>{% endif %}
+    <div>Struk penjualan</div>
+  </header>
+  <div class="receipt-meta mb-3">
+    <div>No: {{ sale.number }}</div>
+    <div>{{ sale.created_at|date:"d/m/Y H:i" }}</div>
+    <div>Kasir: {{ sale.cashier.username }}</div>
+  </div>
+  <hr>
+  <div class="receipt-items">
+    {% for item in sale.items.all %}
+    <section class="receipt-item mb-2">
+      <div class="fw-semibold">{{ item.product_name }}</div>
+      <div>{{ item.quantity }} x Rp{{ item.selling_price_snapshot|rupiah }} <span class="float-end">Rp{{ item.line_total|rupiah }}</span></div>
+      {% if item.product_discount %}<div>Diskon produk <span class="float-end">−Rp{{ item.product_discount|rupiah }}</span></div>{% endif %}
+    </section>
+    {% endfor %}
+  </div>
+  <hr>
+  <div class="receipt-row"><span>Subtotal</span><span>Rp{{ sale.subtotal|rupiah }}</span></div>
+  {% if sale.product_discount %}<div class="receipt-row"><span>Diskon produk</span><span>−Rp{{ sale.product_discount|rupiah }}</span></div>{% endif %}
+  {% if sale.transaction_discount %}<div class="receipt-row"><span>Diskon transaksi</span><span>−Rp{{ sale.transaction_discount|rupiah }}</span></div>{% endif %}
+  {% if sale.special_discount %}<div class="receipt-row"><span>Diskon khusus</span><span>−Rp{{ sale.special_discount|rupiah }}</span></div>{% endif %}
+  <div class="receipt-row fw-bold"><span>Total</span><span>Rp{{ sale.total|rupiah }}</span></div>
+  <hr>
+  <div class="mb-1">Metode pembayaran</div>
+  {% for payment in sale.payments.all %}<div class="receipt-row"><span>{{ payment.get_method_display }}</span><span>Rp{{ payment.amount|rupiah }}</span></div>{% endfor %}
+  <div class="receipt-row"><span>Uang diterima</span><span>Rp{{ received|rupiah }}</span></div>
+  <div class="receipt-row fw-bold"><span>Kembalian</span><span>Rp{{ sale.change|rupiah }}</span></div>
+  <hr>
+  <p class="text-center mb-0">Terima kasih</p>
+</article>
+<style>
+  .receipt { display: flow-root; box-sizing: border-box; width: {% if receipt_width == "80" %}80mm{% else %}58mm{% endif %}; max-width: 100%; padding: 3mm; color: #000; font: 10pt/1.3 monospace; overflow-wrap: anywhere; }
+  .receipt, .receipt * { box-sizing: border-box; }
+  .receipt-row { display: flex; justify-content: space-between; gap: 2mm; }
+  .receipt-row > :last-child { text-align: right; overflow-wrap: anywhere; }
+  .receipt hr { border-top: 1px dashed #000; opacity: 1; }
+  @media print {
+    @page { margin: 0; }
+    html, body { width: {% if receipt_width == "80" %}80mm{% else %}58mm{% endif %} !important; min-width: 0 !important; margin: 0 !important; padding: 0 !important; background: #fff !important; }
+    body > nav, .receipt-actions { display: none !important; }
+    main.container { display: block !important; width: 100% !important; max-width: none !important; margin: 0 !important; padding: 0 !important; }
+    .receipt { display: flow-root; width: {% if receipt_width == "80" %}80mm{% else %}58mm{% endif %} !important; max-width: none !important; margin: 0 !important; padding: 3mm !important; break-inside: avoid; page-break-inside: avoid; }
+  }
+</style>
+<script>
+  function prepareReceiptPrint() {
+    const receipt = document.querySelector(".receipt");
+    if (!receipt) return;
+    const width = receipt.dataset.width === "80" ? 80 : 58;
+    const heightMm = Math.ceil(receipt.getBoundingClientRect().height * 25.4 / 96 + 0.5);
+    let printPageSize = document.getElementById("receipt-page-size");
+    if (!printPageSize) {
+      printPageSize = document.createElement("style");
+      printPageSize.id = "receipt-page-size";
+      document.head.appendChild(printPageSize);
+    }
+    printPageSize.textContent = `@page { size: ${width}mm ${heightMm}mm; margin: 0; }`;
+  }
+  function printReceipt() {
+    prepareReceiptPrint();
+    window.print();
+  }
+  window.addEventListener("beforeprint", prepareReceiptPrint);
+</script>
+{% endblock %}

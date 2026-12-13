@@ -23,7 +23,7 @@
 - [x] 4.2 Pencarian, scanner, keranjang (FR-KS-01 s.d. 07; AC-02, 03; K-07)
 - [x] 4.3 Diskon dan PIN (FR-KS-09, 10; AC-04, 19, 20; K-03, K-04, K-05, K-10, K-11)
 - [x] 4.4 Pembayaran dan simpan atomik (FR-KS-08, 11 s.d. 16; AC-05, 07, 16, 17; K-07, K-08)
-- [ ] 4.5 Struk 58/80 mm (FR-KS-17 s.d. 20; AC-06)
+- [x] 4.5 Struk 58/80 mm (FR-KS-17 s.d. 20; AC-06)
 - [ ] 4.6 Riwayat dan void (FR-KS-21 s.d. 25; AC-08)
 
 ## Fase 5: Laporan

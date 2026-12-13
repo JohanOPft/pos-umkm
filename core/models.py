@@ -166,6 +166,17 @@ class Payment(models.Model):
     amount = models.DecimalField(max_digits=14, decimal_places=2)
 
 
+class StoreProfile(models.Model):
+    """Editable identity printed on receipts; the application uses row with pk=1."""
+    name = models.CharField("Nama toko", max_length=150, default="POS UMKM")
+    address = models.CharField("Alamat toko", max_length=255, blank=True)
+    phone = models.CharField("Telepon toko", max_length=40, blank=True)
+
+    class Meta:
+        verbose_name = "identitas toko"
+        verbose_name_plural = "identitas toko"
+
+
 class Category(models.Model):
     name = models.CharField("Nama kategori", max_length=100)
     name_key = models.CharField(max_length=300, unique=True, editable=False)

@@ -8,7 +8,7 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, SaleItem, Payment
+from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, SaleItem, Payment, StoreProfile
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, calculate_discount_amount,
                            calculate_expected_cash, open_cash_session, verify_special_discount_pin, create_sale)
@@ -278,8 +278,9 @@ class PointOfSaleCartTests(TestCase):
         self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 2})
         token = str(uuid.uuid4())
         payload = {"action": "checkout", "idempotency_key": token, "cash_amount": "20000", "qris_amount": "5000", "qris_confirmed": "yes"}
-        self.assertRedirects(self.client.post("/kasir/", payload), "/kasir/")
-        self.assertRedirects(self.client.post("/kasir/", payload), "/kasir/")
+        receipt_response = self.client.post("/kasir/", payload)
+        self.assertRedirects(receipt_response, f"/kasir/transaksi/{Sale.objects.get().pk}/struk/")
+        self.assertRedirects(self.client.post("/kasir/", payload), f"/kasir/transaksi/{Sale.objects.get().pk}/struk/")
         self.assertEqual(Sale.objects.count(), 1)
         sale = Sale.objects.get()
         self.assertEqual(sale.total, Decimal("25000.00"))
@@ -291,6 +292,51 @@ class PointOfSaleCartTests(TestCase):
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 1)
 
+    def test_struk_menggunakan_snapshot_harga_diskon_pembayaran_dan_lebar_cetak(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "15000", "qris_amount": "0"})
+        sale = Sale.objects.get()
+        self.assertRedirects(response, f"/kasir/transaksi/{sale.pk}/struk/")
+        Product.objects.filter(pk=self.product.pk).update(selling_price=Decimal("99000.00"))
+
+        response = self.client.get(f"/kasir/transaksi/{sale.pk}/struk/?width=80")
+        self.assertContains(response, "Lebar 80 mm")
+        self.assertContains(response, "Teh Botol")
+        self.assertContains(response, "Rp12.500")
+        self.assertNotContains(response, "Rp99.000")
+        self.assertContains(response, "Tunai")
+        self.assertContains(response, "Rp15.000")
+        self.assertContains(response, "Rp2.500")
+        self.assertContains(response, "window.print()")
+        self.assertContains(response, "getBoundingClientRect().height * 25.4 / 96")
+        self.assertContains(response, "size: ${width}mm ${heightMm}mm; margin: 0")
+
+        self.client.get(f"/kasir/transaksi/{sale.pk}/struk/?width=invalid")
+        sale.refresh_from_db()
+        self.assertEqual(sale.total, Decimal("12500.00"))
+        self.assertEqual(sale.change, Decimal("2500.00"))
+        self.assertEqual(sale.payments.count(), 1)
+
+    def test_identitas_toko_dapat_diubah_pemilik_dan_muncul_pada_struk(self):
+        self.open_register()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "12500", "qris_amount": "0"})
+        sale = Sale.objects.get()
+        self.assertEqual(self.client.get("/pemilik/pengaturan-toko/").status_code, 403)
+        self.client.force_login(User.objects.create_user(username="owner-receipt", password="Pass-owner-123!"))
+        response = self.client.post("/pemilik/pengaturan-toko/", {
+            "name": "Toko Melati", "address": "Jl. Mawar No. 5", "phone": "081234567890"})
+        self.assertRedirects(response, "/pemilik/pengaturan-toko/")
+        self.assertContains(self.client.get(f"/kasir/transaksi/{sale.pk}/struk/?width=58"), "Toko Melati")
+        receipt = self.client.get(f"/kasir/transaksi/{sale.pk}/struk/?width=58")
+        self.assertContains(receipt, "Jl. Mawar No. 5")
+        self.assertContains(receipt, "081234567890")
+        self.assertContains(receipt, "size: ${width}mm ${heightMm}mm; margin: 0")
+        self.assertEqual(StoreProfile.objects.get(pk=1).name, "Toko Melati")
+
     def test_kolom_tunai_kosong_dan_qris_3500_dapat_dibayar(self):
         self.open_register()
         self.product.refresh_from_db()
@@ -299,7 +345,7 @@ class PointOfSaleCartTests(TestCase):
         self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
         response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
             "cash_amount": "", "qris_amount": "3500", "qris_confirmed": "yes"})
-        self.assertRedirects(response, "/kasir/")
+        self.assertRedirects(response, f"/kasir/transaksi/{Sale.objects.get().pk}/struk/")
         self.assertEqual(Sale.objects.get().payments.get().method, Payment.Method.QRIS)
 
     def test_input_checkout_tidak_valid_menampilkan_pesan_indonesia(self):
