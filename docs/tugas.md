@@ -7,7 +7,7 @@
 - [x] 1.4 Log aktivitas
 
 ## Fase 2: Produk
-- [ ] 2.1 Kategori (FR-PR-03)
+- [x] 2.1 Kategori (FR-PR-03)
 - [ ] 2.2 CRUD dan arsip produk (FR-PR-01, 02, 04, 08; AC-01)
 - [ ] 2.3 Riwayat harga (FR-PR-09)
 - [ ] 2.4 Barcode pabrikan dan internal (FR-PR-05, 06)

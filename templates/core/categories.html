@@ -1,0 +1,27 @@
+{% extends "core/layout.html" %}
+{% block title %}Kategori | POS UMKM{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div><h1 class="h3 mb-1">Kategori</h1><p class="text-secondary mb-0">Kelola kategori produk.</p></div>
+  <a class="btn btn-primary" href="{% url 'category_create' %}">Tambah kategori</a>
+</div>
+<div class="card shadow-sm"><div class="table-responsive"><table class="table table-striped mb-0">
+  <thead><tr><th>Nama kategori</th><th>Status</th><th class="text-end">Aksi</th></tr></thead>
+  <tbody>
+    {% for category in categories %}
+    <tr>
+      <td>{{ category.name }}</td>
+      <td>{% if category.is_archived %}<span class="badge text-bg-secondary">Diarsipkan</span>{% else %}<span class="badge text-bg-success">Aktif</span>{% endif %}</td>
+      <td class="text-end">
+        <a class="btn btn-sm btn-outline-primary" href="{% url 'category_edit' category.pk %}">Ubah</a>
+        {% if not category.is_archived %}
+        <form class="d-inline" method="post" action="{% url 'category_archive' category.pk %}">
+          {% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit" onclick="return confirm('Arsipkan kategori {{ category.name|escapejs }}?')">Arsipkan</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+    {% empty %}<tr><td colspan="3" class="text-center text-secondary py-4">Belum ada kategori.</td></tr>{% endfor %}
+  </tbody>
+</table></div></div>
+{% endblock %}

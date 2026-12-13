@@ -100,3 +100,22 @@ class ActivityLog(models.Model):
 
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} — {self.actor_username} — {self.activity}"
+
+
+class Category(models.Model):
+    name = models.CharField("Nama kategori", max_length=100)
+    name_key = models.CharField(max_length=300, unique=True, editable=False)
+    is_archived = models.BooleanField("Diarsipkan", default=False)
+
+    class Meta:
+        ordering = ("name", "pk")
+        verbose_name = "kategori"
+        verbose_name_plural = "kategori"
+
+    def __str__(self):
+        return self.name
+
+    def save(self, *args, **kwargs):
+        self.name = self.name.strip()
+        self.name_key = self.name.casefold()
+        super().save(*args, **kwargs)

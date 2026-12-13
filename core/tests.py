@@ -3,7 +3,7 @@ from django.db import IntegrityError
 from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from core.audit import log_activity
-from core.models import ActivityLog
+from core.models import ActivityLog, Category
 
 User = get_user_model()
 
@@ -126,6 +126,55 @@ class ActivityLogAccessTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Log Aktivitas")
         self.assertContains(response, "pemilik")
+
+
+class CategoryManagementTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-kategori", password="Pass-pemilik-123!")
+        self.client.force_login(self.owner)
+
+    def test_pemilik_dapat_menambah_melihat_dan_mengubah_kategori_dengan_log(self):
+        response = self.client.post("/pemilik/kategori/tambah/", {"name": "Minuman"})
+        self.assertRedirects(response, "/pemilik/kategori/")
+        category = Category.objects.get(name="Minuman")
+        self.assertEqual(category.is_archived, False)
+        self.assertEqual(ActivityLog.objects.get().activity, "kategori.ditambahkan")
+
+        response = self.client.get("/pemilik/kategori/")
+        self.assertContains(response, "Minuman")
+
+        response = self.client.post(f"/pemilik/kategori/{category.pk}/ubah/", {"name": "Minuman Dingin"})
+        self.assertRedirects(response, "/pemilik/kategori/")
+        category.refresh_from_db()
+        self.assertEqual(category.name, "Minuman Dingin")
+        self.assertEqual(ActivityLog.objects.order_by("activity").last().activity, "kategori.diubah")
+
+    def test_nama_ganda_tidak_diterima_termasuk_perbedaan_huruf(self):
+        Category.objects.create(name="Makanan")
+        response = self.client.post("/pemilik/kategori/tambah/", {"name": "mAkAnAn"})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Nama kategori sudah digunakan.")
+        self.assertEqual(Category.objects.count(), 1)
+
+    def test_arsip_mengubah_status_tanpa_menghapus_dan_dicatat(self):
+        category = Category.objects.create(name="Sembako")
+        response = self.client.post(f"/pemilik/kategori/{category.pk}/arsip/")
+        self.assertRedirects(response, "/pemilik/kategori/")
+        category.refresh_from_db()
+        self.assertTrue(category.is_archived)
+        self.assertTrue(Category.objects.filter(pk=category.pk).exists())
+        self.assertEqual(ActivityLog.objects.get().activity, "kategori.diarsipkan")
+
+    def test_kasir_ditolak_dan_get_tidak_mengarsipkan(self):
+        cashier = User.objects.create_user(
+            username="kasir-kategori", password="Pass-kasir-123!", role=User.Role.CASHIER
+        )
+        category = Category.objects.create(name="Roti")
+        self.client.force_login(cashier)
+        self.assertEqual(self.client.get("/pemilik/kategori/").status_code, 403)
+        self.assertEqual(self.client.post(f"/pemilik/kategori/{category.pk}/arsip/").status_code, 403)
+        category.refresh_from_db()
+        self.assertFalse(category.is_archived)
 
 
 @override_settings(ROOT_URLCONF="core.tests_urls")
