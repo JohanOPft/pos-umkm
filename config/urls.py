@@ -7,7 +7,7 @@ from core.views import (product_activate, product_archive, product_create, produ
                         product_barcode_label, product_list, product_price_history)
 from core.views import stock_adjustment_create, stock_in_create, stock_out_create
 from core.views import low_stock_list
-from core.views import cash_entry, cash_report, sales_report, profit_report
+from core.views import cash_entry, cash_report, sales_report, profit_report, stock_report
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -26,6 +26,7 @@ urlpatterns = [
     path("pemilik/keuangan/laporan-kas/", cash_report, name="cash_report"),
     path("pemilik/laporan/penjualan/", sales_report, name="sales_report"),
     path("pemilik/laporan/keuntungan/", profit_report, name="profit_report"),
+    path("pemilik/laporan/stok/", stock_report, name="stock_report"),
     path("pemilik/kategori/", category_list, name="category_list"),
     path("pemilik/kategori/tambah/", category_create, name="category_create"),
     path("pemilik/kategori/<int:pk>/ubah/", category_edit, name="category_edit"),

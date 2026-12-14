@@ -32,6 +32,7 @@
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'cash_report' %}">Laporan kas</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'sales_report' %}">Laporan penjualan</a>
             <a class="btn btn-outline-light btn-sm me-2" href="{% url 'profit_report' %}">Laporan keuntungan</a>
+            <a class="btn btn-outline-light btn-sm me-2" href="{% url 'stock_report' %}">Laporan stok</a>
           {% endif %}
           <span class="navbar-text text-white me-3">{{ request.user.username }}</span>
           <form class="d-inline" method="post" action="{% url 'logout' %}">

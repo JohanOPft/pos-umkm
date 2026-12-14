@@ -1,7 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from decimal import Decimal
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 import uuid
 from django.db import IntegrityError, transaction
 from unittest.mock import patch
@@ -858,6 +858,61 @@ class ProfitReportTests(TestCase):
     def test_laporan_laba_hanya_bisa_dibuka_pemilik(self):
         self.client.force_login(self.cashier)
         self.assertEqual(self.client.get("/pemilik/laporan/keuntungan/").status_code, 403)
+
+
+class StockReportTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-laporan-stok", password="Pass-owner-123!")
+        self.cashier = User.objects.create_user(username="kasir-laporan-stok", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        category = Category.objects.create(name="Laporan stok")
+        self.active = Product.objects.create(sku="STOCK-REPORT-A", name="Produk Aktif", category=category,
+            purchase_price=Decimal("9000.00"), average_cost=Decimal("12.34"), minimum_stock=5)
+        self.archived = Product.objects.create(sku="STOCK-REPORT-B", name="Produk Arsip", category=category,
+            purchase_price=Decimal("100.00"), average_cost=Decimal("50.25"), minimum_stock=1)
+        self.today = timezone.localdate()
+        apply_stock_movement(product_id=self.active.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=5, reason="Stok awal laporan", movement_date=self.today - timedelta(days=2), user=self.cashier)
+        apply_stock_movement(product_id=self.active.pk, movement_type=StockMovement.MovementType.OUTBOUND,
+            quantity=-1, reason="Barang rusak", movement_date=self.today, user=self.cashier)
+        apply_stock_movement(product_id=self.archived.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=2, reason="Stok arsip", movement_date=self.today - timedelta(days=2), user=self.cashier)
+        self.archived.refresh_from_db()
+        self.archived.is_archived = True
+        self.archived.save(update_fields=("is_archived",))
+
+    def test_laporan_stok_hanya_untuk_pemilik(self):
+        self.client.force_login(self.cashier)
+        self.assertEqual(self.client.get("/pemilik/laporan/stok/").status_code, 403)
+
+    def test_persediaan_memakai_stok_dan_hpp_rata_rata_dan_menyertakan_produk_arsip(self):
+        self.client.force_login(self.owner)
+        response = self.client.get("/pemilik/laporan/stok/", {
+            "period": "custom", "date_from": self.today.isoformat(), "date_to": self.today.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["inventory_value"], Decimal("149.86"))
+        rows = {row["product"].pk: row for row in response.context["products"]}
+        self.assertEqual(rows[self.active.pk]["product"].stock, 4)
+        self.assertTrue(rows[self.active.pk]["is_low"])
+        self.assertEqual(rows[self.active.pk]["inventory_value"], Decimal("49.36"))
+        self.assertEqual(rows[self.archived.pk]["product"].stock, 2)
+        self.assertFalse(rows[self.archived.pk]["is_low"])
+        self.assertEqual(rows[self.archived.pk]["inventory_value"], Decimal("100.50"))
+        self.assertContains(response, "Produk Arsip")
+        self.assertContains(response, "Arsip")
+        self.assertContains(response, "Rp149,86")
+
+    def test_histori_masuk_keluar_difilter_periode(self):
+        self.client.force_login(self.owner)
+        response = self.client.get("/pemilik/laporan/stok/", {
+            "period": "custom", "date_from": self.today.isoformat(), "date_to": self.today.isoformat(),
+        })
+        movements = list(response.context["movements"])
+        self.assertEqual(len(movements), 1)
+        self.assertEqual(movements[0].product, self.active)
+        self.assertEqual(movements[0].quantity, -1)
+        self.assertContains(response, "Barang rusak")
+        self.assertNotContains(response, "Stok awal laporan")
 
 
 class HalamanBerandaTests(TestCase):

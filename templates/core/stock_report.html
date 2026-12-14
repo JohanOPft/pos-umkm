@@ -1,0 +1,37 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+{% block title %}Laporan stok | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">Laporan stok dan nilai persediaan</h1>
+<form method="get" class="card card-body mb-4"><div class="row g-3 align-items-end">
+  <div class="col-md-4"><label class="form-label" for="{{ form.period.id_for_label }}">{{ form.period.label }}</label>{{ form.period }}</div>
+  <div class="col-md-3"><label class="form-label" for="{{ form.date_from.id_for_label }}">{{ form.date_from.label }}</label>{{ form.date_from }}{{ form.date_from.errors }}</div>
+  <div class="col-md-3"><label class="form-label" for="{{ form.date_to.id_for_label }}">{{ form.date_to.label }}</label>{{ form.date_to }}{{ form.date_to.errors }}</div>
+  <div class="col-md-2"><button class="btn btn-primary w-100">Tampilkan</button></div>
+</div><div class="form-text mt-2">Filter riwayat pergerakan mengikuti periode dan tanggal Asia/Jakarta.</div></form>
+{% if valid %}
+<p class="text-secondary">Periode riwayat: {{ date_from|date:"d/m/Y" }} – {{ date_to|date:"d/m/Y" }} (Asia/Jakarta)</p>
+<div class="card card-body mb-4"><span class="text-secondary">Total nilai persediaan saat ini</span><strong class="fs-4">Rp{{ inventory_value|rupiah_decimal }}</strong><small>Stok saat ini × HPP rata-rata</small></div>
+<h2 class="h4">Persediaan per produk</h2>
+<div class="table-responsive card mb-4"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Produk</th><th>SKU</th><th>Kategori</th><th>Status</th><th class="text-end">Stok saat ini</th><th class="text-end">Stok minimum</th><th class="text-end">HPP rata-rata</th><th class="text-end">Nilai persediaan</th></tr></thead>
+  <tbody>{% for row in products %}<tr>
+    <td>{{ row.product.name }}</td><td>{{ row.product.sku }}</td><td>{{ row.product.category.name }}</td>
+    <td>{% if row.product.is_archived %}<span class="badge text-bg-secondary">Arsip</span>{% else %}<span class="badge text-bg-success">Aktif</span>{% endif %}{% if row.is_low %} <span class="badge text-bg-warning">Stok menipis</span>{% endif %}</td>
+    <td class="text-end">{{ row.product.stock }}</td><td class="text-end">{{ row.product.minimum_stock }}</td>
+    <td class="text-end">Rp{{ row.product.average_cost|rupiah_decimal }}</td><td class="text-end">Rp{{ row.inventory_value|rupiah_decimal }}</td>
+  </tr>{% empty %}<tr><td colspan="8" class="text-center text-secondary py-4">Belum ada produk.</td></tr>{% endfor %}</tbody>
+  <tfoot><tr class="fw-bold"><td colspan="7" class="text-end">Total nilai persediaan</td><td class="text-end">Rp{{ inventory_value|rupiah_decimal }}</td></tr></tfoot>
+</table></div>
+<h2 class="h4">Riwayat masuk/keluar</h2>
+<div class="table-responsive card"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Tanggal</th><th>Jenis pergerakan</th><th>Produk</th><th class="text-end">Perubahan</th><th class="text-end">Stok sebelum</th><th class="text-end">Stok sesudah</th><th>Alasan</th><th>Pengguna</th></tr></thead>
+  <tbody>{% for movement in movements %}<tr>
+    <td>{{ movement.movement_date|date:"d/m/Y" }}</td><td>{{ movement.get_movement_type_display }}{% if movement.quantity > 0 %} <span class="badge text-bg-success">Masuk</span>{% else %} <span class="badge text-bg-secondary">Keluar</span>{% endif %}</td>
+    <td>{{ movement.product.name }}{% if movement.product.is_archived %} <span class="badge text-bg-secondary">Arsip</span>{% endif %}</td>
+    <td class="text-end">{{ movement.quantity }}</td><td class="text-end">{{ movement.stock_before }}</td><td class="text-end">{{ movement.stock_after }}</td>
+    <td>{{ movement.reason }}</td><td>{{ movement.actor_username }}</td>
+  </tr>{% empty %}<tr><td colspan="8" class="text-center text-secondary py-4">Tidak ada pergerakan stok pada periode ini.</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endif %}
+{% endblock %}

@@ -307,6 +307,10 @@ class SalesReportFilterForm(forms.Form):
         return cleaned
 
 
+class StockReportFilterForm(SalesReportFilterForm):
+    """Use the same Jakarta-local period choices for stock movement reports."""
+
+
 class CartItemForm(forms.Form):
     product_id = forms.IntegerField(min_value=1, widget=forms.HiddenInput())
     quantity = forms.IntegerField(label="Jumlah", min_value=1,
@@ -908,6 +912,51 @@ def profit_report(request):
         "net_sales": net_sales, "hpp_total": hpp_total, "gross_profit": gross_profit,
         "operating_expenses": operating_expenses, "net_profit": net_profit,
         "best_sellers": ranked_products,
+    })
+
+
+@owner_required
+def stock_report(request):
+    form = StockReportFilterForm(request.GET or None)
+    if request.GET:
+        valid = form.is_valid()
+        values = form.cleaned_data if valid else {}
+        period = values.get("period")
+    else:
+        valid = True
+        values = {"period": "daily"}
+        period = "daily"
+
+    today = timezone.localtime(timezone.now(), JAKARTA_TIME_ZONE).date()
+    start = end = None
+    if valid:
+        if period == "daily":
+            start = end = today
+        elif period == "weekly":
+            start = today - timedelta(days=today.weekday())
+            end = start + timedelta(days=6)
+        elif period == "monthly":
+            start = today.replace(day=1)
+            end = today.replace(day=monthrange(today.year, today.month)[1])
+        elif period == "custom":
+            start, end = values.get("date_from"), values.get("date_to")
+
+    products = Product.objects.select_related("category").order_by("name", "pk")
+    inventory_rows = []
+    inventory_value = Decimal("0.00")
+    for product in products:
+        value = Decimal(product.stock) * product.average_cost
+        inventory_value += value
+        inventory_rows.append({"product": product, "inventory_value": value,
+            "is_low": product.stock <= product.minimum_stock})
+
+    movements = StockMovement.objects.none()
+    if valid and start and end:
+        movements = StockMovement.objects.filter(movement_date__gte=start, movement_date__lte=end)
+        movements = movements.select_related("product", "user").order_by("-movement_date", "-created_at", "-pk")
+    return render(request, "core/stock_report.html", {
+        "form": form, "valid": valid, "period": period, "date_from": start, "date_to": end,
+        "products": inventory_rows, "inventory_value": inventory_value, "movements": movements,
     })
 
 
