@@ -1,5 +1,7 @@
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, time, timedelta
+from calendar import monthrange
+from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model
 import secrets
@@ -61,6 +63,7 @@ class RupiahDecimalField(forms.DecimalField):
             raise
 
 User = get_user_model()
+JAKARTA_TIME_ZONE = ZoneInfo("Asia/Jakarta")
 
 
 class CategoryForm(forms.ModelForm):
@@ -275,6 +278,30 @@ class CashReportFilterForm(forms.Form):
 
     def clean(self):
         cleaned = super().clean()
+        if cleaned.get("date_from") and cleaned.get("date_to") and cleaned["date_from"] > cleaned["date_to"]:
+            self.add_error("date_to", "Tanggal akhir tidak boleh lebih awal dari tanggal awal.")
+        return cleaned
+
+
+class SalesReportFilterForm(forms.Form):
+    PERIOD_CHOICES = (
+        ("daily", "Harian"), ("weekly", "Mingguan"),
+        ("monthly", "Bulanan"), ("custom", "Rentang tanggal"),
+    )
+    period = forms.ChoiceField(label="Periode", choices=PERIOD_CHOICES,
+        widget=forms.Select(attrs={"class": "form-select"}), initial="daily")
+    date_from = forms.DateField(label="Dari tanggal", required=False, input_formats=("%Y-%m-%d",),
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+    date_to = forms.DateField(label="Sampai tanggal", required=False, input_formats=("%Y-%m-%d",),
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("period") == "custom":
+            if not cleaned.get("date_from"):
+                self.add_error("date_from", "Tanggal awal wajib diisi untuk rentang tanggal.")
+            if not cleaned.get("date_to"):
+                self.add_error("date_to", "Tanggal akhir wajib diisi untuk rentang tanggal.")
         if cleaned.get("date_from") and cleaned.get("date_to") and cleaned["date_from"] > cleaned["date_to"]:
             self.add_error("date_to", "Tanggal akhir tidak boleh lebih awal dari tanggal awal.")
         return cleaned
@@ -748,6 +775,62 @@ def cash_report(request):
                     else summary["expected_balance"],
                 "physical_cash": session.physical_cash, "difference": session.difference})
     return render(request, "core/cash_report.html", {"form": form, "rows": rows, "totals": totals, "valid": valid})
+
+
+@owner_required
+def sales_report(request):
+    form = SalesReportFilterForm(request.GET or None)
+    if request.GET:
+        valid = form.is_valid()
+        values = form.cleaned_data if valid else {}
+        period = values.get("period")
+    else:
+        valid = True
+        values = {"period": "daily"}
+        period = "daily"
+
+    today = timezone.localtime(timezone.now(), JAKARTA_TIME_ZONE).date()
+    start = end = None
+    if valid:
+        if period == "daily":
+            start = end = today
+        elif period == "weekly":
+            start = today - timedelta(days=today.weekday())
+            end = start + timedelta(days=6)
+        elif period == "monthly":
+            start = today.replace(day=1)
+            end = today.replace(day=monthrange(today.year, today.month)[1])
+        elif period == "custom":
+            start, end = values.get("date_from"), values.get("date_to")
+
+    sales = Sale.objects.select_related("cashier").prefetch_related("payments").order_by("-created_at", "-pk")
+    if valid and start and end:
+        start_at = timezone.make_aware(datetime.combine(start, time.min), JAKARTA_TIME_ZONE)
+        day_after_end = timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min), JAKARTA_TIME_ZONE)
+        sales = sales.filter(created_at__gte=start_at, created_at__lt=day_after_end)
+    else:
+        sales = Sale.objects.none()
+
+    rows = []
+    net_sales = Decimal("0.00")
+    total_discounts = Decimal("0.00")
+    completed_count = 0
+    void_count = 0
+    for sale in sales:
+        discount = sale.product_discount + sale.transaction_discount + sale.special_discount
+        methods = ", ".join(dict.fromkeys(payment.get_method_display() for payment in sale.payments.all())) or "—"
+        rows.append({"sale": sale, "discount": discount, "payment_methods": methods})
+        if sale.status == Sale.Status.COMPLETED:
+            completed_count += 1
+            net_sales += sale.total
+            total_discounts += discount
+        else:
+            void_count += 1
+    return render(request, "core/sales_report.html", {
+        "form": form, "rows": rows, "valid": valid, "period": period,
+        "date_from": start, "date_to": end, "net_sales": net_sales,
+        "total_discounts": total_discounts, "completed_count": completed_count, "void_count": void_count,
+    })
 
 
 def _change_cart_quantity(cart, product_id, quantity, *, replace=False):

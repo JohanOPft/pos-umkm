@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from decimal import Decimal
+from datetime import datetime, timezone as dt_timezone
 import uuid
 from django.db import IntegrityError, transaction
 from unittest.mock import patch
@@ -692,6 +693,86 @@ class SaleVoidAtomicTests(TestCase):
         self.cashier.refresh_from_db()
         self.assertEqual(self.cashier.discount_pin_failed_attempts, 0)
         self.assertEqual(Sale.objects.get().status, Sale.Status.COMPLETED)
+
+
+class SalesReportTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-laporan-jual", password="Pass-owner-123!")
+        self.owner.set_owner_pin("654321")
+        self.owner.save(update_fields=("owner_pin_hash",))
+        self.cashier = User.objects.create_user(username="kasir-laporan-jual", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.session = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        category = Category.objects.create(name="Laporan jual")
+        self.product = Product.objects.create(sku="REPORT-SALE-1", name="Teh Snapshot", category=category,
+            selling_price=Decimal("10000.00"), average_cost=Decimal("4000.00"))
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=10, reason="Stok laporan", user=self.cashier)
+        Discount.objects.create(scope=Discount.Scope.PRODUCT, product=self.product, kind=Discount.Kind.PERCENT,
+            value=Decimal("10"), is_active=True)
+        self.client.force_login(self.owner)
+
+    def make_sale(self, amount):
+        self.product.refresh_from_db()
+        self.product.selling_price = Decimal(amount)
+        self.product.save()
+        sale, _ = create_sale(cart={str(self.product.pk): 1}, cash_session_id=self.session.pk,
+            cashier=self.cashier, cash_amount=Decimal(amount), qris_amount=Decimal("0"), idempotency_key=uuid.uuid4())
+        return sale
+
+    def report(self, start, end):
+        return self.client.get("/pemilik/laporan/penjualan/", {
+            "period": "custom", "date_from": start, "date_to": end,
+        })
+
+    def test_hanya_pemilik_dapat_membuka_laporan(self):
+        self.client.force_login(self.cashier)
+        self.assertEqual(self.client.get("/pemilik/laporan/penjualan/").status_code, 403)
+
+    def test_filter_harian_mingguan_bulanan_dan_rentang_tanggal(self):
+        sale = self.make_sale("10000.00")
+        today = timezone.localtime(sale.created_at).date()
+        for period in ("daily", "weekly", "monthly"):
+            response = self.client.get("/pemilik/laporan/penjualan/", {"period": period})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([row["sale"].pk for row in response.context["rows"]], [sale.pk])
+        response = self.report(today.isoformat(), today.isoformat())
+        self.assertEqual([row["sale"].pk for row in response.context["rows"]], [sale.pk])
+        response = self.client.get("/pemilik/laporan/penjualan/", {"period": "custom"})
+        self.assertContains(response, "Tanggal awal wajib diisi")
+
+    def test_laporan_memakai_snapshot_menampilkan_void_tapi_mengecualikannya_dari_netto(self):
+        completed = self.make_sale("10000.00")
+        voided = self.make_sale("20000.00")
+        status, _ = void_sale(sale_id=voided.pk, user=self.cashier, pin="654321",
+            reason="Void laporan", refund_method=Sale.RefundMethod.CASH)
+        self.assertEqual(status, "ok")
+        self.product.refresh_from_db()
+        self.product.selling_price = Decimal("99000.00")
+        self.product.save()
+
+        report_date = timezone.localtime(completed.created_at).date().isoformat()
+        response = self.report(report_date, report_date)
+        self.assertEqual(response.context["net_sales"], Decimal("9000.00"))
+        self.assertEqual(response.context["total_discounts"], Decimal("1000.00"))
+        self.assertEqual(response.context["completed_count"], 1)
+        self.assertEqual(response.context["void_count"], 1)
+        self.assertEqual({row["sale"].pk for row in response.context["rows"]}, {completed.pk, voided.pk})
+        self.assertContains(response, completed.number)
+        self.assertContains(response, voided.number)
+        self.assertContains(response, "Tunai")
+        self.assertContains(response, "Dibatalkan")
+        self.assertContains(response, "Rp9.000")
+        self.assertNotContains(response, "Rp99.000")
+
+    def test_filter_rentang_memakai_batas_hari_waktu_asia_jakarta(self):
+        before_midnight = self.make_sale("10000.00")
+        after_midnight = self.make_sale("10000.00")
+        Sale.objects.filter(pk=before_midnight.pk).update(
+            created_at=datetime(2026, 5, 10, 16, 59, tzinfo=dt_timezone.utc))
+        Sale.objects.filter(pk=after_midnight.pk).update(
+            created_at=datetime(2026, 5, 10, 17, 0, tzinfo=dt_timezone.utc))
+        response = self.report("2026-05-10", "2026-05-10")
+        self.assertEqual({row["sale"].pk for row in response.context["rows"]}, {before_midnight.pk})
 
 
 class HalamanBerandaTests(TestCase):

@@ -1,0 +1,30 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+{% block title %}Laporan penjualan | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">Laporan penjualan</h1>
+<form method="get" class="card card-body mb-4"><div class="row g-3 align-items-end">
+  <div class="col-md-4"><label class="form-label" for="{{ form.period.id_for_label }}">{{ form.period.label }}</label>{{ form.period }}</div>
+  <div class="col-md-3"><label class="form-label" for="{{ form.date_from.id_for_label }}">{{ form.date_from.label }}</label>{{ form.date_from }}{{ form.date_from.errors }}</div>
+  <div class="col-md-3"><label class="form-label" for="{{ form.date_to.id_for_label }}">{{ form.date_to.label }}</label>{{ form.date_to }}{{ form.date_to.errors }}</div>
+  <div class="col-md-2"><button class="btn btn-primary w-100">Tampilkan</button></div>
+</div>
+<div class="form-text mt-2">Periode harian, mingguan, dan bulanan mengikuti tanggal Asia/Jakarta. Isi tanggal awal dan akhir untuk memilih rentang tertentu.</div>
+</form>
+{% if valid %}
+<div class="row g-3 mb-4">
+  <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Penjualan bersih</span><strong>Rp{{ net_sales|rupiah }}</strong><small>{{ completed_count }} transaksi selesai</small></div></div>
+  <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Total diskon</span><strong>Rp{{ total_discounts|rupiah }}</strong><small>Transaksi selesai dalam periode</small></div></div>
+  <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Transaksi void</span><strong>{{ void_count }}</strong><small>Ditandai dan tidak masuk penjualan bersih</small></div></div>
+</div>
+<p class="text-secondary">Periode: {{ date_from|date:"d/m/Y" }} – {{ date_to|date:"d/m/Y" }} (Asia/Jakarta)</p>
+<div class="table-responsive card"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Nomor transaksi</th><th>Tanggal</th><th>Kasir</th><th class="text-end">Total</th><th class="text-end">Diskon</th><th>Metode pembayaran</th><th>Status</th></tr></thead>
+  <tbody>{% for row in rows %}<tr class="{% if row.sale.status == 'void' %}table-secondary{% endif %}">
+    <td>{{ row.sale.number }}</td><td>{{ row.sale.created_at|date:"d/m/Y H:i" }}</td><td>{{ row.sale.cashier.username }}</td>
+    <td class="text-end">Rp{{ row.sale.total|rupiah }}</td><td class="text-end">Rp{{ row.discount|rupiah }}</td>
+    <td>{{ row.payment_methods }}</td><td>{% if row.sale.status == "void" %}<span class="badge text-bg-secondary">Dibatalkan</span>{% else %}<span class="badge text-bg-success">Selesai</span>{% endif %}</td>
+  </tr>{% empty %}<tr><td colspan="7" class="text-center text-secondary py-4">Tidak ada transaksi pada periode ini.</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endif %}
+{% endblock %}
