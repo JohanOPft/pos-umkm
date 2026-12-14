@@ -1,0 +1,29 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+{% block title %}{% if entry_type == 'income' %}Pemasukan{% else %}Pengeluaran{% endif %} | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">{% if entry_type == 'income' %}Catat pemasukan{% else %}Catat pengeluaran{% endif %}</h1>
+{% if messages %}{% for message in messages %}<div class="alert alert-success">{{ message }}</div>{% endfor %}{% endif %}
+{% if entry_type == 'income' %}<p class="text-secondary">Catat pemasukan selain penjualan. Penerimaan penjualan dihitung langsung dari transaksi agar tidak tercatat dua kali.</p>{% endif %}
+<form method="post" class="card card-body mb-4" autocomplete="off">
+  {% csrf_token %}{{ form.non_field_errors }}
+  <div class="row g-3">
+    <div class="col-md-3"><label class="form-label" for="{{ form.date.id_for_label }}">{{ form.date.label }}</label>{{ form.date }}{{ form.date.errors }}</div>
+    <div class="col-md-3"><label class="form-label" for="{{ form.category.id_for_label }}">{{ form.category.label }}</label>{{ form.category }}{{ form.category.errors }}</div>
+    <div class="col-md-3"><label class="form-label" for="{{ form.amount.id_for_label }}">{{ form.amount.label }} (Rp)</label>{{ form.amount }}{{ form.amount.errors }}</div>
+    <div class="col-md-3"><label class="form-label" for="{{ form.payment_method.id_for_label }}">{{ form.payment_method.label }}</label>{{ form.payment_method }}{{ form.payment_method.errors }}</div>
+    <div class="col-md-9"><label class="form-label" for="{{ form.description.id_for_label }}">{{ form.description.label }}</label>{{ form.description }}{{ form.description.errors }}</div>
+    <div class="col-md-3 d-flex align-items-end"><button class="btn btn-primary w-100">Simpan catatan</button></div>
+  </div>
+  <div class="form-text mt-2">Tunai dicatat pada sesi kasir yang sedang terbuka dan memengaruhi saldo laci. Non-tunai tidak memengaruhi saldo laci.</div>
+</form>
+<h2 class="h4">Riwayat {% if entry_type == 'income' %}pemasukan{% else %}pengeluaran{% endif %}</h2>
+<div class="table-responsive card"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Tanggal</th><th>Kategori</th><th>Keterangan</th><th>Metode</th><th>Sesi</th><th>Pengguna</th><th class="text-end">Nominal</th></tr></thead>
+  <tbody>{% for entry in entries %}<tr>
+    <td>{{ entry.date|date:"d/m/Y" }}</td><td>{{ entry.category }}</td><td>{{ entry.description }}</td>
+    <td>{{ entry.get_payment_method_display }}</td><td>{% if entry.cash_session %}{{ entry.cash_session.opened_at|date:"d/m/Y H:i" }}{% else %}—{% endif %}</td>
+    <td>{{ entry.actor_username }}</td><td class="text-end">Rp{{ entry.amount|rupiah }}</td>
+  </tr>{% empty %}<tr><td colspan="7" class="text-center text-secondary py-4">Belum ada catatan.</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endblock %}

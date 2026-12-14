@@ -131,6 +131,51 @@ class CashSession(models.Model):
         return self.closed_at is None
 
 
+class CashRecord(models.Model):
+    class PaymentMethod(models.TextChoices):
+        CASH = "cash", "Tunai"
+        NON_CASH = "non_cash", "Non-tunai"
+
+    date = models.DateField("Tanggal", default=timezone.localdate, db_index=True)
+    category = models.CharField("Kategori", max_length=100)
+    amount = models.DecimalField("Nominal", max_digits=14, decimal_places=2)
+    description = models.CharField("Keterangan", max_length=255)
+    payment_method = models.CharField("Metode", max_length=10, choices=PaymentMethod.choices)
+    cash_session = models.ForeignKey(CashSession, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="%(class)s_records")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+        related_name="%(class)s_records")
+    actor_username = models.CharField(max_length=150)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        abstract = True
+
+
+class Income(CashRecord):
+    class Meta:
+        ordering = ("-date", "-pk")
+        verbose_name = "pemasukan"
+        verbose_name_plural = "pemasukan"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="income_amount_positive"),
+            models.CheckConstraint(condition=(models.Q(payment_method="cash", cash_session__isnull=False)
+                | models.Q(payment_method="non_cash", cash_session__isnull=True)), name="income_session_matches_method"),
+        ]
+
+
+class Expense(CashRecord):
+    class Meta:
+        ordering = ("-date", "-pk")
+        verbose_name = "pengeluaran"
+        verbose_name_plural = "pengeluaran"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="expense_amount_positive"),
+            models.CheckConstraint(condition=(models.Q(payment_method="cash", cash_session__isnull=False)
+                | models.Q(payment_method="non_cash", cash_session__isnull=True)), name="expense_session_matches_method"),
+        ]
+
+
 class Sale(models.Model):
     class Status(models.TextChoices):
         COMPLETED = "completed", "Selesai"

@@ -14,3 +14,6 @@ Semua butir disetujui pemilik proyek.
 | K-09 | Tambahkan tabel incomes (pemasukan) dan price_histories (riwayat harga). | DIPUTUSKAN |
 | K-10 | Percobaan PIN diskon khusus dibatasi 5 kali salah dalam 15 menit per akun yang sedang login; setelah itu akun dikunci 15 menit. Penjualan tanpa PIN tetap dapat berjalan. | DIPUTUSKAN |
 | K-11 | Diskon produk nominal berlaku per unit dan dikalikan kuantitas; potongan per unit tidak boleh melebihi harga jual per unit. | DIPUTUSKAN |
+| K-12 | Pemasukan dan pengeluaran manual memiliki metode Tunai atau Non-tunai. Tunai wajib terikat pada sesi kasir yang sedang terbuka dan memengaruhi saldo laci; Non-tunai tidak memengaruhi saldo laci dan tidak terikat pada sesi. | DIPUTUSKAN |
+| K-13 | Laporan kas periode menampilkan saldo dan selisih per sesi, disertai total arus kas periode. Saldo awal/akhir dari beberapa sesi tidak dijumlahkan. | DIPUTUSKAN |
+| K-14 | Saldo kas sesi = saldo awal + tunai bersih seluruh penjualan (termasuk yang void) − refund tunai + pemasukan tunai manual − pengeluaran tunai manual. Selisih = uang fisik − saldo kas sesi. Refund tunai void adalah sebesar total transaksi. Sesi tertutup tidak dapat diubah. | DIPUTUSKAN |

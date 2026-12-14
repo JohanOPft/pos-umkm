@@ -8,11 +8,11 @@ import secrets
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q, Sum
+from django.db.models import Sum
 from django.utils import timezone
 
 from core.audit import log_activity
-from core.models import CashSession, Discount, Payment, Product, Sale, SaleItem, StockMovement
+from core.models import CashSession, Discount, Payment, Product, Sale, SaleItem, StockMovement, Income, Expense
 
 
 def calculate_discount_amount(base, kind, value):
@@ -119,6 +119,68 @@ def calculate_expected_cash(opening_balance, cash_sales_net=Decimal("0.00")):
     return Decimal(opening_balance) + Decimal(cash_sales_net)
 
 
+def calculate_session_cash(session):
+    """Return cash-lane totals and expected balance for one session."""
+    sales_cash = Payment.objects.filter(sale__cash_session=session, method=Payment.Method.CASH).aggregate(
+        total=Sum("amount"))["total"] or Decimal("0.00")
+    change = Sale.objects.filter(cash_session=session).aggregate(total=Sum("change"))["total"] or Decimal("0.00")
+    refunds = Sale.objects.filter(cash_session=session, status=Sale.Status.VOID,
+        refund_method=Sale.RefundMethod.CASH).aggregate(total=Sum("total"))["total"] or Decimal("0.00")
+    incomes = Income.objects.filter(cash_session=session, payment_method=Income.PaymentMethod.CASH).aggregate(
+        total=Sum("amount"))["total"] or Decimal("0.00")
+    expenses = Expense.objects.filter(cash_session=session, payment_method=Expense.PaymentMethod.CASH).aggregate(
+        total=Sum("amount"))["total"] or Decimal("0.00")
+    sales_net = sales_cash - change
+    cash_in = sales_cash + incomes
+    cash_out = change + refunds + expenses
+    return {
+        "sales_cash": sales_cash, "change": change, "sales_net": sales_net,
+        "refunds": refunds, "incomes": incomes, "expenses": expenses,
+        "cash_in": cash_in, "cash_out": cash_out,
+        "net_flow": cash_in - cash_out,
+        "expected_balance": Decimal(session.opening_balance) + sales_net - refunds + incomes - expenses,
+    }
+
+
+@transaction.atomic
+def record_cash_entry(*, entry_type, entry_date, category, amount, description, payment_method, user):
+    """Record owner-entered other income or expense; cash rows belong to an open drawer session."""
+    User = get_user_model()
+    if getattr(user, "role", None) != User.Role.OWNER:
+        raise ValidationError("Hanya Pemilik yang dapat mencatat pemasukan atau pengeluaran.")
+    model = {"income": Income, "expense": Expense}.get(entry_type)
+    if model is None:
+        raise ValidationError("Jenis catatan keuangan tidak valid.")
+    try:
+        amount = Decimal(amount)
+    except Exception as error:
+        raise ValidationError("Nominal tidak valid.") from error
+    if amount <= 0:
+        raise ValidationError("Nominal harus lebih besar dari nol.")
+    category = str(category).strip()
+    description = str(description).strip()
+    if not category or len(category) > 100:
+        raise ValidationError("Kategori wajib diisi dan maksimal 100 karakter.")
+    if not description or len(description) > 255:
+        raise ValidationError("Keterangan wajib diisi dan maksimal 255 karakter.")
+    if payment_method not in model.PaymentMethod.values:
+        raise ValidationError("Metode pembayaran tidak valid.")
+    cash_session = None
+    if payment_method == model.PaymentMethod.CASH:
+        cash_session = CashSession.objects.select_for_update().filter(closed_at__isnull=True).first()
+        if cash_session is None:
+            raise ValidationError("Catatan tunai hanya dapat dibuat saat ada sesi kasir terbuka.")
+    entry = model.objects.create(date=entry_date, category=category, amount=amount,
+        description=description, payment_method=payment_method, cash_session=cash_session,
+        user=user, actor_username=user.get_username())
+    label = "pemasukan" if entry_type == "income" else "pengeluaran"
+    log_activity(user=user, activity=f"keuangan.{label}.dicatat", object_type=entry_type,
+        object_id=entry.pk, changes={"tanggal": entry.date.isoformat(), "kategori": entry.category,
+        "nominal": str(entry.amount), "metode": entry.get_payment_method_display(),
+        "keterangan": entry.description})
+    return entry
+
+
 @transaction.atomic
 def open_cash_session(*, opening_balance, user):
     amount = Decimal(opening_balance)
@@ -142,11 +204,7 @@ def close_cash_session(*, session_id, physical_cash, user, cash_sales_net=Decima
     physical = Decimal(physical_cash)
     if physical < 0:
         raise ValidationError({"physical_cash": "Uang fisik tidak boleh negatif."})
-    cash_sales_net = Sale.objects.filter(cash_session=session, status=Sale.Status.COMPLETED).aggregate(
-        total=Sum("payments__amount", filter=Q(payments__method=Payment.Method.CASH)),
-    )["total"] or Decimal("0.00")
-    cash_sales_net -= Sale.objects.filter(cash_session=session, status=Sale.Status.COMPLETED).aggregate(total=Sum("change"))["total"] or Decimal("0.00")
-    expected = calculate_expected_cash(session.opening_balance, cash_sales_net)
+    expected = calculate_session_cash(session)["expected_balance"]
     session.expected_balance = expected
     session.physical_cash = physical
     session.difference = physical - expected

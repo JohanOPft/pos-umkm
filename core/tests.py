@@ -5,14 +5,15 @@ import uuid
 from django.db import IntegrityError, transaction
 from unittest.mock import patch
 from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.utils import timezone
 
 from core.audit import log_activity
 from core.barcodes import code39_svg
-from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, SaleItem, Payment, StoreProfile
+from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, SaleItem, Payment, StoreProfile, Income, Expense
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, calculate_discount_amount,
                            calculate_expected_cash, open_cash_session, verify_special_discount_pin, create_sale,
-                           void_sale, close_cash_session)
+                           void_sale, close_cash_session, record_cash_entry, calculate_session_cash)
 from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal, format_rupiah_input
 from core.views import RupiahDecimalField, CheckoutPaymentForm, CashSessionOpenForm, CashSessionCloseForm, SpecialDiscountForm
 
@@ -487,6 +488,130 @@ class SaleHistoryAndVoidTests(TestCase):
         self.assertEqual(Sale.objects.count(), 1)
         self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.VOID).count(), 0)
         self.assertEqual(Sale.objects.get().status, Sale.Status.COMPLETED)
+
+
+class CashLedgerTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-keuangan", password="Pass-owner-123!")
+        self.owner.set_owner_pin("654321")
+        self.owner.save(update_fields=("owner_pin_hash",))
+        self.cashier = User.objects.create_user(username="kasir-keuangan", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.category = Category.objects.create(name="Keuangan")
+        self.product = Product.objects.create(sku="CASH-1", name="Produk Kas", category=self.category,
+            selling_price=Decimal("10000.00"), average_cost=Decimal("4000.00"))
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=10, reason="Stok kas", user=self.cashier)
+
+    def sale(self, session, *, amount=Decimal("10000.00")):
+        self.product.refresh_from_db()
+        self.product.selling_price = amount
+        self.product.save()
+        sale, _ = create_sale(cart={str(self.product.pk): 1}, cash_session_id=session.pk, cashier=self.cashier,
+            cash_amount=amount, qris_amount=Decimal("0"), idempotency_key=uuid.uuid4())
+        return sale
+
+    def entry(self, entry_type, session_method, amount, *, user=None):
+        return record_cash_entry(entry_type=entry_type, entry_date=timezone.localdate(), category="Operasional",
+            amount=Decimal(amount), description="Catatan uji", payment_method=session_method, user=user or self.owner)
+
+    def test_pemilik_dapat_mencatat_dan_melihat_pemasukan_pengeluaran_dengan_audit(self):
+        session = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        self.client.force_login(self.owner)
+        income_response = self.client.post("/pemilik/keuangan/pemasukan/", {
+            "date": timezone.localdate().isoformat(), "category": "Sewa rak", "amount": "2500",
+            "description": "Pendapatan lain", "payment_method": Income.PaymentMethod.CASH,
+        })
+        self.assertRedirects(income_response, "/pemilik/keuangan/pemasukan/")
+        expense_response = self.client.post("/pemilik/keuangan/pengeluaran/", {
+            "date": timezone.localdate().isoformat(), "category": "Listrik", "amount": "500",
+            "description": "Token listrik", "payment_method": Expense.PaymentMethod.CASH,
+        })
+        self.assertRedirects(expense_response, "/pemilik/keuangan/pengeluaran/")
+        self.assertContains(self.client.get("/pemilik/keuangan/pengeluaran/"), "Token listrik")
+        self.assertEqual(Income.objects.get().cash_session, session)
+        self.assertEqual(Expense.objects.get().cash_session, session)
+        self.assertEqual(ActivityLog.objects.filter(activity="keuangan.pemasukan.dicatat").count(), 1)
+        self.assertEqual(ActivityLog.objects.filter(activity="keuangan.pengeluaran.dicatat").count(), 1)
+        report = self.client.get("/pemilik/keuangan/laporan-kas/")
+        self.assertContains(report, "Saldo akhir seharusnya")
+        self.assertContains(report, "Rp102.000")
+
+    def test_non_tunai_tidak_memerlukan_sesi_dan_tidak_mengubah_saldo(self):
+        self.entry("income", Income.PaymentMethod.NON_CASH, "7000")
+        self.entry("expense", Expense.PaymentMethod.NON_CASH, "2000")
+        self.assertIsNone(Income.objects.get().cash_session)
+        self.assertIsNone(Expense.objects.get().cash_session)
+        self.assertEqual(CashSession.objects.count(), 0)
+
+    def test_catatan_tunai_ditolak_jika_sesi_tidak_terbuka_dan_kasir_tidak_diizinkan(self):
+        with self.assertRaisesMessage(ValidationError, "sesi kasir terbuka"):
+            self.entry("income", Income.PaymentMethod.CASH, "1000")
+        session = open_cash_session(opening_balance=Decimal("10000"), user=self.cashier)
+        close_cash_session(session_id=session.pk, physical_cash=Decimal("10000"), user=self.cashier)
+        with self.assertRaisesMessage(ValidationError, "sesi kasir terbuka"):
+            self.entry("expense", Expense.PaymentMethod.CASH, "1000")
+        self.client.force_login(self.cashier)
+        self.assertEqual(self.client.post("/pemilik/keuangan/pemasukan/", {}).status_code, 403)
+        self.assertEqual(Income.objects.count(), 0)
+        self.assertEqual(Expense.objects.count(), 0)
+
+    def test_penjualan_dihitung_dari_transaksi_bukan_dicatat_ulang_dan_void_refund_masuk_rumus_sesi(self):
+        session = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        regular_sale = self.sale(session, amount=Decimal("10000.00"))
+        void_sale_record = self.sale(session, amount=Decimal("3000.00"))
+        self.assertEqual(Income.objects.count(), 0)
+        status, _ = void_sale(sale_id=void_sale_record.pk, user=self.cashier, pin="654321",
+            reason="Salah input", refund_method=Sale.RefundMethod.CASH)
+        self.assertEqual(status, "ok")
+        self.entry("income", Income.PaymentMethod.CASH, "2500")
+        self.entry("income", Income.PaymentMethod.NON_CASH, "9000")
+        self.entry("expense", Expense.PaymentMethod.CASH, "500")
+        self.entry("expense", Expense.PaymentMethod.NON_CASH, "2000")
+
+        summary = calculate_session_cash(session)
+        self.assertEqual(summary["sales_cash"], Decimal("13000.00"))
+        self.assertEqual(summary["refunds"], Decimal("3000.00"))
+        self.assertEqual(summary["incomes"], Decimal("2500.00"))
+        self.assertEqual(summary["expenses"], Decimal("500.00"))
+        self.assertEqual(summary["expected_balance"], Decimal("112000.00"))
+        closed = close_cash_session(session_id=session.pk, physical_cash=Decimal("112000"), user=self.cashier)
+        self.assertEqual(closed.expected_balance, Decimal("112000.00"))
+        self.assertEqual(closed.difference, Decimal("0.00"))
+        self.assertNotEqual(regular_sale.pk, void_sale_record.pk)
+
+    def test_laporan_periode_menyajikan_saldo_per_sesi_dan_tidak_menjumlahkan_saldo_awal_akhir(self):
+        first = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        self.entry("income", Income.PaymentMethod.CASH, "1000")
+        close_cash_session(session_id=first.pk, physical_cash=Decimal("101000"), user=self.cashier)
+        second = open_cash_session(opening_balance=Decimal("101000"), user=self.cashier)
+        self.entry("expense", Expense.PaymentMethod.CASH, "2000")
+        self.client.force_login(self.owner)
+        response = self.client.get("/pemilik/keuangan/laporan-kas/", {
+            "date_from": first.opened_at.date().isoformat(), "date_to": second.opened_at.date().isoformat(),
+        })
+        self.assertEqual(len(response.context["rows"]), 2)
+        self.assertEqual(response.context["totals"]["cash_in"], Decimal("1000.00"))
+        self.assertEqual(response.context["totals"]["cash_out"], Decimal("2000.00"))
+        self.assertEqual(response.context["totals"]["net_flow"], Decimal("-1000.00"))
+        self.assertEqual(response.context["rows"][0]["session"].opening_balance, Decimal("100000.00"))
+        self.assertEqual(response.context["rows"][1]["session"].opening_balance, Decimal("101000.00"))
+
+class SaleVoidAtomicTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-void-atomic", password="Pass-owner-123!")
+        self.owner.set_owner_pin("654321")
+        self.owner.save(update_fields=("owner_pin_hash",))
+        self.cashier = User.objects.create_user(username="kasir-void-atomic", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.session = open_cash_session(opening_balance=Decimal("50000"), user=self.cashier)
+        category = Category.objects.create(name="Uji void atomic")
+        self.product = Product.objects.create(sku="VOID-ATOMIC-1", name="Produk Void Atomic", category=category,
+            selling_price=Decimal("10000.00"), average_cost=Decimal("4000.00"))
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=5, reason="Stok uji", user=self.cashier)
+        self.sale = create_sale(cart={str(self.product.pk): 1}, cash_session_id=self.session.pk,
+            cashier=self.cashier, cash_amount=Decimal("10000"), qris_amount=Decimal("0"),
+            idempotency_key=uuid.uuid4())[0]
+        self.client.force_login(self.cashier)
 
     def test_pin_salah_dibatasi_dengan_counter_yang_sama_dan_tidak_void(self):
         for index in range(4):

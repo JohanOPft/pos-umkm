@@ -10,6 +10,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
 from django.core.exceptions import ValidationError
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.db import IntegrityError, transaction
 from django.db.models import F, Q
@@ -18,9 +19,11 @@ from django.utils import timezone
 from core.audit import log_activity
 from core.barcodes import code39_svg
 from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, StoreProfile
+from core.models import Income, Expense
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
-                           calculate_cart_discounts, close_cash_session, open_cash_session,
+                           calculate_cart_discounts, close_cash_session, open_cash_session, record_cash_entry,
+                           calculate_session_cash,
                            verify_special_discount_pin, create_sale, void_sale)
 from core.templatetags.rupiah import format_rupiah, format_rupiah_input
 
@@ -244,6 +247,37 @@ class SaleVoidForm(forms.Form):
         widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "off"}))
     refund_method = forms.ChoiceField(label="Metode pengembalian", choices=Sale.RefundMethod.choices,
         widget=forms.Select(attrs={"class": "form-select"}))
+
+
+class CashEntryForm(forms.Form):
+    date = forms.DateField(label="Tanggal", initial=timezone.localdate,
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+    category = forms.CharField(label="Kategori", max_length=100,
+        widget=forms.TextInput(attrs={"class": "form-control"}))
+    amount = RupiahDecimalField(label="Nominal", min_value=Decimal("0.01"), max_digits=14, decimal_places=2,
+        widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
+    description = forms.CharField(label="Keterangan", max_length=255,
+        widget=forms.TextInput(attrs={"class": "form-control"}))
+    payment_method = forms.ChoiceField(label="Metode", choices=Income.PaymentMethod.choices,
+        widget=forms.Select(attrs={"class": "form-select"}))
+
+
+class CashReportFilterForm(forms.Form):
+    date_from = forms.DateField(label="Dari tanggal", required=False, input_formats=("%Y-%m-%d",),
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+    date_to = forms.DateField(label="Sampai tanggal", required=False, input_formats=("%Y-%m-%d",),
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+
+    def __init__(self, *args, **kwargs):
+        today = timezone.localdate()
+        kwargs.setdefault("initial", {"date_from": today.replace(day=1), "date_to": today})
+        super().__init__(*args, **kwargs)
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("date_from") and cleaned.get("date_to") and cleaned["date_from"] > cleaned["date_to"]:
+            self.add_error("date_to", "Tanggal akhir tidak boleh lebih awal dari tanggal awal.")
+        return cleaned
 
 
 class CartItemForm(forms.Form):
@@ -662,6 +696,58 @@ def sale_detail(request, sale_id):
     sale.refresh_from_db()
     return render(request, "core/sale_detail.html", {"sale": sale, "void_form": void_form,
         "can_void": sale.status == Sale.Status.COMPLETED and sale.cash_session.is_open})
+
+
+@owner_required
+def cash_entry(request, entry_type):
+    if entry_type not in {"income", "expense"}:
+        raise Http404
+    model = Income if entry_type == "income" else Expense
+    form = CashEntryForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        values = form.cleaned_data
+        try:
+            record_cash_entry(entry_type=entry_type, entry_date=values["date"], category=values["category"],
+                amount=values["amount"], description=values["description"],
+                payment_method=values["payment_method"], user=request.user)
+        except ValidationError as error:
+            form.add_error(None, error.messages[0] if hasattr(error, "messages") else str(error))
+        else:
+            messages.success(request, "Pemasukan berhasil dicatat." if entry_type == "income"
+                             else "Pengeluaran berhasil dicatat.")
+            return redirect("income_entry" if entry_type == "income" else "expense_entry")
+    entries = model.objects.select_related("user", "cash_session").order_by("-date", "-pk")[:100]
+    return render(request, "core/cash_entry.html", {"form": form, "entries": entries, "entry_type": entry_type})
+
+
+@owner_required
+def cash_report(request):
+    form = CashReportFilterForm(request.GET or None)
+    if request.GET:
+        valid = form.is_valid()
+        values = form.cleaned_data if valid else {}
+    else:
+        valid = True
+        values = form.initial
+    start = values.get("date_from")
+    end = values.get("date_to")
+    sessions = CashSession.objects.select_related("opened_by", "closed_by").order_by("opened_at", "pk")
+    if start:
+        sessions = sessions.filter(opened_at__gte=timezone.make_aware(datetime.combine(start, time.min)))
+    if end:
+        sessions = sessions.filter(opened_at__lt=timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min)))
+    rows = []
+    totals = {key: Decimal("0.00") for key in ("cash_in", "cash_out", "net_flow", "sales_cash", "change", "refunds", "incomes", "expenses")}
+    if valid:
+        for session in sessions:
+            summary = calculate_session_cash(session)
+            for key in totals:
+                totals[key] += summary[key]
+            rows.append({"session": session, "summary": summary,
+                "expected_balance": session.expected_balance if not session.is_open and session.expected_balance is not None
+                    else summary["expected_balance"],
+                "physical_cash": session.physical_cash, "difference": session.difference})
+    return render(request, "core/cash_report.html", {"form": form, "rows": rows, "totals": totals, "valid": valid})
 
 
 def _change_cart_quantity(cart, product_id, quantity, *, replace=False):

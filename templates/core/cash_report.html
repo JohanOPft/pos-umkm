@@ -1,0 +1,31 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+{% block title %}Laporan kas | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">Laporan kas per periode</h1>
+<form method="get" class="card card-body mb-4"><div class="row g-3 align-items-end">
+  <div class="col-md-4"><label class="form-label" for="{{ form.date_from.id_for_label }}">{{ form.date_from.label }}</label>{{ form.date_from }}{{ form.date_from.errors }}</div>
+  <div class="col-md-4"><label class="form-label" for="{{ form.date_to.id_for_label }}">{{ form.date_to.label }}</label>{{ form.date_to }}{{ form.date_to.errors }}</div>
+  <div class="col-md-4"><button class="btn btn-primary w-100">Tampilkan laporan</button></div>
+</div></form>
+{% if valid %}
+<div class="row g-3 mb-4">
+  <div class="col-md-4"><div class="card card-body h-100"><div class="text-secondary">Total arus masuk tunai</div><strong>Rp{{ totals.cash_in|rupiah }}</strong><small>Penjualan tunai sebelum kembalian + pemasukan manual tunai</small></div></div>
+  <div class="col-md-4"><div class="card card-body h-100"><div class="text-secondary">Total arus keluar tunai</div><strong>Rp{{ totals.cash_out|rupiah }}</strong><small>Kembalian + refund tunai + pengeluaran manual tunai</small></div></div>
+  <div class="col-md-4"><div class="card card-body h-100"><div class="text-secondary">Arus kas bersih periode</div><strong>Rp{{ totals.net_flow|rupiah }}</strong><small>Arus masuk − arus keluar; saldo antar-sesi tidak dijumlahkan</small></div></div>
+</div>
+<div class="table-responsive card"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Sesi (dibuka)</th><th>Status</th><th class="text-end">Saldo awal</th><th class="text-end">Penjualan tunai bersih</th><th class="text-end">Refund tunai</th><th class="text-end">Pemasukan tunai</th><th class="text-end">Pengeluaran tunai</th><th class="text-end">Saldo akhir seharusnya</th><th class="text-end">Uang fisik</th><th class="text-end">Selisih</th></tr></thead>
+  <tbody>{% for row in rows %}<tr>
+    <td>{{ row.session.opened_at|date:"d/m/Y H:i" }}<div class="small text-secondary">{{ row.session.opened_by.username }}</div></td>
+    <td>{% if row.session.is_open %}<span class="badge text-bg-success">Terbuka</span>{% else %}<span class="badge text-bg-secondary">Ditutup</span>{% endif %}</td>
+    <td class="text-end">Rp{{ row.session.opening_balance|rupiah }}</td><td class="text-end">Rp{{ row.summary.sales_net|rupiah }}</td>
+    <td class="text-end">Rp{{ row.summary.refunds|rupiah }}</td><td class="text-end">Rp{{ row.summary.incomes|rupiah }}</td>
+    <td class="text-end">Rp{{ row.summary.expenses|rupiah }}</td><td class="text-end">Rp{{ row.expected_balance|rupiah }}</td>
+    <td class="text-end">{% if row.physical_cash != None %}Rp{{ row.physical_cash|rupiah }}{% else %}—{% endif %}</td>
+    <td class="text-end">{% if row.difference != None %}Rp{{ row.difference|rupiah }}{% else %}—{% endif %}</td>
+  </tr>{% empty %}<tr><td colspan="10" class="text-center text-secondary py-4">Tidak ada sesi kasir pada periode ini.</td></tr>{% endfor %}</tbody>
+</table></div>
+<p class="text-secondary mt-3 mb-0">Saldo awal dan saldo akhir ditampilkan per sesi, tidak dijumlahkan. Catatan non-tunai tidak masuk ke arus kas laci.</p>
+{% endif %}
+{% endblock %}

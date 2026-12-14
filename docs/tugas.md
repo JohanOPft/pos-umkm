@@ -27,7 +27,7 @@
 - [x] 4.6 Riwayat dan void (FR-KS-21 s.d. 25; AC-08; K-02, K-06)
 
 ## Fase 5: Laporan
-- [ ] 5.1 Pemasukan, pengeluaran, laporan kas (FR-KU-01 s.d. 04; AC-13)
+- [x] 5.1 Pemasukan, pengeluaran, laporan kas (FR-KU-01 s.d. 04; AC-13; K-12 s.d. K-14)
 - [ ] 5.2 Laporan penjualan (FR-LP-02 s.d. 04; AC-11)
 - [ ] 5.3 Laba dan produk terlaris (FR-LP-05, 07; AC-12)
 - [ ] 5.4 Laporan stok dan nilai persediaan (FR-LP-08, 09; AC-09)
