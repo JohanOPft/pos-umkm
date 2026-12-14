@@ -1,0 +1,4 @@
+<div class="d-flex flex-wrap gap-2 mb-3" aria-label="Ekspor laporan">
+  <a class="btn btn-outline-primary btn-sm" href="{% url 'report_export' report_type 'pdf' %}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}">Unduh PDF</a>
+  <a class="btn btn-outline-success btn-sm" href="{% url 'report_export' report_type 'xlsx' %}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}">Unduh Excel</a>
+</div>

@@ -9,6 +9,7 @@
   <div class="col-md-4"><button class="btn btn-primary w-100">Tampilkan laporan</button></div>
 </div></form>
 {% if valid %}
+{% include "core/report_export_buttons.html" with report_type="cash" %}
 <div class="row g-3 mb-4">
   <div class="col-md-4"><div class="card card-body h-100"><div class="text-secondary">Total arus masuk tunai</div><strong>Rp{{ totals.cash_in|rupiah }}</strong><small>Penjualan tunai sebelum kembalian + pemasukan manual tunai</small></div></div>
   <div class="col-md-4"><div class="card card-body h-100"><div class="text-secondary">Total arus keluar tunai</div><strong>Rp{{ totals.cash_out|rupiah }}</strong><small>Kembalian + refund tunai + pengeluaran manual tunai</small></div></div>

@@ -3,6 +3,8 @@ from django.core.exceptions import ValidationError
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone as dt_timezone
 import uuid
+from io import BytesIO
+from openpyxl import load_workbook
 from django.db import IntegrityError, transaction
 from unittest.mock import patch
 from django.test import Client, SimpleTestCase, TestCase, override_settings
@@ -913,6 +915,113 @@ class DashboardTests(TestCase):
         self.assertEqual(denied.status_code, 403)
         self.assertContains(self.client.get("/kasir/"), "Kasir")
         self.assertNotContains(self.client.get("/kasir/"), "Laporan keuntungan")
+
+
+class ReportExportTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-ekspor", password="Pass-owner-123!")
+        self.cashier = User.objects.create_user(username="kasir-ekspor", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.session = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        self.category = Category.objects.create(name="Ekspor")
+        self.category.name = "@SUM(1,2)"
+        self.category.save()
+        self.product = Product.objects.create(sku="+EXPORT-1", name="=2+2", category=self.category,
+            selling_price=Decimal("250.00"), average_cost=Decimal("90.00"), minimum_stock=3)
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=5, reason="-2+3", user=self.cashier)
+        self.sale, _ = create_sale(cart={str(self.product.pk): 1}, cash_session_id=self.session.pk,
+            cashier=self.cashier, cash_amount=Decimal("250.00"), qris_amount=Decimal("0"), idempotency_key=uuid.uuid4())
+        self.today = timezone.localtime(self.sale.created_at).date()
+        StoreProfile.objects.create(pk=1, name="Toko Uji Ekspor", address="Jalan Contoh 1", phone="08123456789")
+        self.client.force_login(self.owner)
+
+    def test_semua_laporan_dapat_diunduh_pdf_dan_xlsx_dengan_identitas_dan_filter(self):
+        params = {"period": "custom", "date_from": self.today.isoformat(), "date_to": self.today.isoformat()}
+        for report_type in ("sales", "profit", "best_sellers", "stock", "cash"):
+            for file_format in ("pdf", "xlsx"):
+                with self.subTest(report_type=report_type, file_format=file_format):
+                    response = self.client.get(f"/pemilik/laporan/{report_type}/ekspor/{file_format}/", params)
+                    self.assertEqual(response.status_code, 200)
+                    if file_format == "pdf":
+                        self.assertEqual(response["Content-Type"], "application/pdf")
+                        self.assertTrue(response.content.startswith(b"%PDF-"))
+                        self.assertIn(b"Toko Uji Ekspor", response.content)
+                        self.assertIn(b"Jalan Contoh 1", response.content)
+                        self.assertIn(b"08123456789", response.content)
+                        self.assertIn(b"Periode:", response.content)
+                        self.assertIn(f"{self.today:%d/%m/%Y}".encode(), response.content)
+                        self.assertIn(b"Rp", response.content)
+                        self.assertRegex(response.content, rb"\d{2}/\d{2}/\d{4} \d{2}:\d{2}")
+                        self.assertIn(f"{self.today:%Y%m%d}".encode(), response["Content-Disposition"].encode())
+                    else:
+                        self.assertEqual(response["Content-Type"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        workbook = load_workbook(BytesIO(response.content), data_only=False)
+                        self.assertEqual(workbook["Ringkasan"]["A1"].value, "Toko Uji Ekspor")
+                        self.assertEqual(workbook["Ringkasan"]["A2"].value, "Jalan Contoh 1")
+                        self.assertEqual(workbook["Ringkasan"]["A3"].value, "08123456789")
+                        self.assertEqual(workbook["Ringkasan"]["A4"].value, {
+                            "sales": "Laporan Penjualan", "profit": "Laporan Keuntungan",
+                            "best_sellers": "Laporan Produk Terlaris", "stock": "Laporan Stok",
+                            "cash": "Laporan Kas",
+                        }[report_type])
+                        self.assertEqual(workbook["Ringkasan"]["B6"].data_type, "d")
+                        self.assertEqual(workbook["Ringkasan"]["B6"].number_format, "dd/mm/yyyy hh:mm")
+                        self.assertEqual(workbook["Ringkasan"]["B9"].data_type, "n")
+                        self.assertEqual(workbook["Ringkasan"]["B9"].number_format, '"Rp" #,##0')
+                        if report_type == "sales":
+                            sheet = workbook["Rincian penjualan"]
+                            self.assertEqual(sheet["B5"].data_type, "d")
+                            self.assertEqual(sheet["B5"].number_format, "dd/mm/yyyy hh:mm")
+                            self.assertEqual(sheet["D5"].number_format, '"Rp" #,##0')
+                        elif report_type == "cash":
+                            sheet = workbook["Kas per sesi"]
+                            self.assertEqual(sheet["A5"].number_format, "dd/mm/yyyy hh:mm")
+                            self.assertEqual(sheet["D5"].number_format, '"Rp" #,##0')
+                        elif report_type == "stock":
+                            sheet = workbook["Riwayat masuk-keluar"]
+                            self.assertEqual(sheet["A5"].data_type, "d")
+                            self.assertEqual(sheet["A5"].number_format, "dd/mm/yyyy")
+
+    def test_excel_menyimpan_angka_sebagai_numerik_dan_teks_awalan_rumus_sebagai_teks(self):
+        params = {"period": "custom", "date_from": self.today.isoformat(), "date_to": self.today.isoformat()}
+        response = self.client.get("/pemilik/laporan/best_sellers/ekspor/xlsx/", params)
+        workbook = load_workbook(BytesIO(response.content), data_only=False)
+        overview = workbook["Ringkasan"]
+        self.assertEqual(overview["B9"].data_type, "n")
+        self.assertEqual(overview["B9"].value, 250)
+        products = workbook["Produk terlaris"]
+        self.assertEqual(products["A5"].value, "=2+2")
+        self.assertEqual(products["A5"].data_type, "s")
+        self.assertNotEqual(products["A5"].data_type, "f")
+
+        stock_response = self.client.get("/pemilik/laporan/stock/ekspor/xlsx/", {
+            "period": "custom", "date_from": self.today.isoformat(), "date_to": self.today.isoformat(),
+        })
+        stock_workbook = load_workbook(BytesIO(stock_response.content), data_only=False)
+        inventory = stock_workbook["Persediaan per produk"]
+        for cell, unsafe_text in (("A5", "=2+2"), ("B5", "+EXPORT-1"), ("C5", "@SUM(1,2)")):
+            self.assertEqual(inventory[cell].value, unsafe_text)
+            self.assertEqual(inventory[cell].data_type, "s")
+        self.assertEqual(inventory["E5"].data_type, "n")
+        movements = stock_workbook["Riwayat masuk-keluar"]
+        reason_cell = next(cell for (cell,) in movements.iter_rows(min_row=5, min_col=7, max_col=7)
+                           if cell.value == "-2+3")
+        self.assertEqual(reason_cell.data_type, "s")
+
+    def test_pdf_memformat_waktu_dan_nominal_rupiah(self):
+        from core.report_exports import _pdf_value
+
+        self.assertEqual(_pdf_value(datetime(2026, 12, 14, 15, 17)), "14/12/2026 15:17")
+        self.assertEqual(_pdf_value(Decimal("35000.00")), "Rp35.000")
+
+    def test_ekspor_mengikuti_filter_dan_hanya_pemilik(self):
+        params = {"period": "custom", "date_from": self.today.isoformat(), "date_to": self.today.isoformat()}
+        page = self.client.get("/pemilik/laporan/penjualan/", params)
+        self.assertContains(page, "sales/ekspor/pdf/")
+        self.assertContains(page, f"date_from={self.today.isoformat()}")
+        self.client.force_login(self.cashier)
+        for report_type in ("sales", "profit", "best_sellers", "stock", "cash"):
+            self.assertEqual(self.client.get(f"/pemilik/laporan/{report_type}/ekspor/pdf/", params).status_code, 403)
 
 
 class StockReportTests(TestCase):

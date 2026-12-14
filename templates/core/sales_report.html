@@ -12,6 +12,7 @@
 <div class="form-text mt-2">Periode harian, mingguan, dan bulanan mengikuti tanggal Asia/Jakarta. Isi tanggal awal dan akhir untuk memilih rentang tertentu.</div>
 </form>
 {% if valid %}
+{% include "core/report_export_buttons.html" with report_type="sales" %}
 <div class="row g-3 mb-4">
   <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Penjualan bersih</span><strong>Rp{{ net_sales|rupiah }}</strong><small>{{ completed_count }} transaksi selesai</small></div></div>
   <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Total diskon</span><strong>Rp{{ total_discounts|rupiah }}</strong><small>Transaksi selesai dalam periode</small></div></div>

@@ -10,6 +10,7 @@
   <div class="col-md-2"><button class="btn btn-primary w-100">Tampilkan</button></div>
 </div><div class="form-text mt-2">Filter riwayat pergerakan mengikuti periode dan tanggal Asia/Jakarta.</div></form>
 {% if valid %}
+{% include "core/report_export_buttons.html" with report_type="stock" %}
 <p class="text-secondary">Periode riwayat: {{ date_from|date:"d/m/Y" }} – {{ date_to|date:"d/m/Y" }} (Asia/Jakarta)</p>
 <div class="card card-body mb-4"><span class="text-secondary">Total nilai persediaan saat ini</span><strong class="fs-4">Rp{{ inventory_value|rupiah_decimal }}</strong><small>Stok saat ini × HPP rata-rata</small></div>
 <h2 class="h4">Persediaan per produk</h2>

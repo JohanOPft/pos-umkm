@@ -12,6 +12,8 @@
 <div class="form-text mt-2">Periode mengikuti zona waktu Asia/Jakarta. Isi tanggal awal dan akhir untuk memilih rentang tertentu.</div>
 </form>
 {% if valid %}
+{% include "core/report_export_buttons.html" with report_type="profit" %}
+{% include "core/report_export_buttons.html" with report_type="best_sellers" %}
 <p class="text-secondary">Periode: {{ date_from|date:"d/m/Y" }} – {{ date_to|date:"d/m/Y" }} (Asia/Jakarta)</p>
 <div class="row g-3 mb-4">
   <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Penjualan bersih</span><strong>Rp{{ net_sales|rupiah_decimal }}</strong></div></div>

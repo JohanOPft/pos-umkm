@@ -12,7 +12,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
 from django.core.exceptions import ValidationError
-from django.http import Http404
+from django.http import Http404, HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.db import IntegrityError, transaction
@@ -23,6 +23,7 @@ from core.audit import log_activity
 from core.barcodes import code39_svg
 from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, StoreProfile
 from core.models import Income, Expense
+from core.report_exports import _period_text, make_pdf, make_xlsx, report_export_data
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, close_cash_session, open_cash_session, record_cash_entry,
@@ -775,8 +776,7 @@ def cash_entry(request, entry_type):
     return render(request, "core/cash_entry.html", {"form": form, "entries": entries, "entry_type": entry_type})
 
 
-@owner_required
-def cash_report(request):
+def _cash_report_context(request):
     form = CashReportFilterForm(request.GET or None)
     if request.GET:
         valid = form.is_valid()
@@ -802,11 +802,16 @@ def cash_report(request):
                 "expected_balance": session.expected_balance if not session.is_open and session.expected_balance is not None
                     else summary["expected_balance"],
                 "physical_cash": session.physical_cash, "difference": session.difference})
-    return render(request, "core/cash_report.html", {"form": form, "rows": rows, "totals": totals, "valid": valid})
+    return {"form": form, "rows": rows, "totals": totals, "valid": valid,
+            "date_from": start, "date_to": end}
 
 
 @owner_required
-def sales_report(request):
+def cash_report(request):
+    return render(request, "core/cash_report.html", _cash_report_context(request))
+
+
+def _sales_report_context(request):
     form = SalesReportFilterForm(request.GET or None)
     if request.GET:
         valid = form.is_valid()
@@ -854,15 +859,19 @@ def sales_report(request):
             total_discounts += discount
         else:
             void_count += 1
-    return render(request, "core/sales_report.html", {
+    return {
         "form": form, "rows": rows, "valid": valid, "period": period,
         "date_from": start, "date_to": end, "net_sales": net_sales,
         "total_discounts": total_discounts, "completed_count": completed_count, "void_count": void_count,
-    })
+    }
 
 
 @owner_required
-def profit_report(request):
+def sales_report(request):
+    return render(request, "core/sales_report.html", _sales_report_context(request))
+
+
+def _profit_report_context(request):
     form = SalesReportFilterForm(request.GET or None)
     if request.GET:
         valid = form.is_valid()
@@ -888,10 +897,15 @@ def profit_report(request):
             start, end = values.get("date_from"), values.get("date_to")
 
     metrics = _profit_metrics_for_period(start, end) if valid and start and end else _empty_profit_metrics()
-    return render(request, "core/profit_report.html", {
+    return {
         "form": form, "valid": valid, "period": period, "date_from": start, "date_to": end,
         **{key: value for key, value in metrics.items() if key != "sales"},
-    })
+    }
+
+
+@owner_required
+def profit_report(request):
+    return render(request, "core/profit_report.html", _profit_report_context(request))
 
 
 def _empty_profit_metrics():
@@ -947,8 +961,7 @@ def _profit_metrics_for_period(start, end):
             "net_profit": net_profit, "best_sellers": ranked_products}
 
 
-@owner_required
-def stock_report(request):
+def _stock_report_context(request):
     form = StockReportFilterForm(request.GET or None)
     if request.GET:
         valid = form.is_valid()
@@ -986,10 +999,50 @@ def stock_report(request):
     if valid and start and end:
         movements = StockMovement.objects.filter(movement_date__gte=start, movement_date__lte=end)
         movements = movements.select_related("product", "user").order_by("-movement_date", "-created_at", "-pk")
-    return render(request, "core/stock_report.html", {
+    return {
         "form": form, "valid": valid, "period": period, "date_from": start, "date_to": end,
         "products": inventory_rows, "inventory_value": inventory_value, "movements": movements,
-    })
+    }
+
+
+@owner_required
+def stock_report(request):
+    return render(request, "core/stock_report.html", _stock_report_context(request))
+
+
+@owner_required
+def report_export(request, report_type, file_format):
+    builders = {
+        "sales": _sales_report_context,
+        "profit": _profit_report_context,
+        "best_sellers": _profit_report_context,
+        "stock": _stock_report_context,
+        "cash": _cash_report_context,
+    }
+    if report_type not in builders or file_format not in {"pdf", "xlsx"}:
+        raise Http404("Ekspor laporan tidak ditemukan.")
+    context = builders[report_type](request)
+    if not context["valid"]:
+        return HttpResponseBadRequest("Filter laporan tidak valid.")
+    store, _ = StoreProfile.objects.get_or_create(pk=1)
+    title, summary, tables = report_export_data(report_type, context)
+    if report_type == "best_sellers":
+        title = "Laporan Produk Terlaris"
+    period = _period_text(context)
+    created_at = timezone.localtime(timezone.now(), JAKARTA_TIME_ZONE)
+    if file_format == "pdf":
+        content = make_pdf(store=store, title=title, period=period, summary=summary,
+                           tables=tables, created_at=created_at)
+        content_type = "application/pdf"
+    else:
+        content = make_xlsx(store=store, title=title, period=period, summary=summary,
+                            tables=tables, created_at=created_at)
+        content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    date_from, date_to = context.get("date_from"), context.get("date_to")
+    date_suffix = f"-{date_from:%Y%m%d}-{date_to:%Y%m%d}" if date_from and date_to else ""
+    response = HttpResponse(content, content_type=content_type)
+    response["Content-Disposition"] = f'attachment; filename="{report_type}{date_suffix}.{file_format}"'
+    return response
 
 
 def _change_cart_quantity(cart, product_id, quantity, *, replace=False):
