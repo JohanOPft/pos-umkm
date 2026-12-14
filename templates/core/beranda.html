@@ -1,13 +1,32 @@
 {% extends "core/layout.html" %}
+{% load rupiah %}
 
-{% block title %}Beranda | POS UMKM{% endblock %}
+{% block title %}Dashboard | POS UMKM{% endblock %}
 
 {% block content %}
-<section class="p-4 p-md-5 bg-light rounded-3">
-  <div class="container-fluid py-2">
-    <p class="text-uppercase text-secondary small fw-semibold mb-2">Sistem Kasir</p>
-    <h1 class="display-6 fw-bold">Sistem Kasir POS UMKM</h1>
-    <p class="col-md-8 fs-5 text-secondary mb-0">Fondasi aplikasi kasir untuk membantu operasional toko Anda.</p>
-  </div>
-</section>
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div><h1 class="h2 mb-1">Dashboard Pemilik</h1><p class="text-secondary mb-0">Ringkasan hari ini, {{ today|date:"d F Y" }} (Asia/Jakarta)</p></div>
+</div>
+<div class="row g-3 mb-4">
+  <div class="col-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Omzet</div><div class="fs-4 fw-semibold">{{ net_sales|rupiah }}</div></div></div></div>
+  <div class="col-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Transaksi</div><div class="fs-4 fw-semibold">{{ transaction_count }}</div></div></div></div>
+  <div class="col-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Produk terjual</div><div class="fs-4 fw-semibold">{{ products_sold }}</div></div></div></div>
+  <div class="col-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Estimasi laba kotor</div><div class="fs-4 fw-semibold">{{ gross_profit|rupiah }}</div></div></div></div>
+  <div class="col-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Pengeluaran</div><div class="fs-4 fw-semibold">{{ operating_expenses|rupiah }}</div></div></div></div>
+  <div class="col-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Produk terlaris</div>{% if best_seller %}<div class="fw-semibold">{{ best_seller.name }}</div><div class="text-secondary">{{ best_seller.quantity }} terjual</div>{% else %}<div class="text-secondary">Belum ada penjualan</div>{% endif %}</div></div></div>
+  <div class="col-12 col-xl-6"><div class="card h-100"><div class="card-body"><div class="text-secondary mb-1">Stok menipis</div>{% if low_stock_products %}<ul class="mb-0">{% for product in low_stock_products|slice:":4" %}<li>{{ product.name }} — {{ product.stock }} (minimum {{ product.minimum_stock }})</li>{% endfor %}</ul>{% else %}<div class="text-secondary">Tidak ada stok menipis</div>{% endif %}</div></div></div>
+</div>
+<section class="card"><div class="card-body"><h2 class="h5">Transaksi per jam</h2><p class="text-secondary">Transaksi selesai hari ini; void tidak dihitung.</p><div style="height: 300px"><canvas id="dailySalesChart" aria-label="Grafik jumlah transaksi per jam"></canvas></div></div></section>
+{{ chart_labels|json_script:"dashboard-chart-labels" }}
+{{ chart_data|json_script:"dashboard-chart-data" }}
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+  const chartLabels = JSON.parse(document.getElementById("dashboard-chart-labels").textContent);
+  const chartData = JSON.parse(document.getElementById("dashboard-chart-data").textContent);
+  new Chart(document.getElementById("dailySalesChart"), {
+    type: "bar",
+    data: {labels: chartLabels, datasets: [{label: "Transaksi", data: chartData, backgroundColor: "#0d6efd"}]},
+    options: {responsive: true, maintainAspectRatio: false, scales: {y: {beginAtZero: true, ticks: {precision: 0}}}}
+  });
+</script>
 {% endblock %}

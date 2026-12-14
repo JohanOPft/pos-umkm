@@ -860,6 +860,61 @@ class ProfitReportTests(TestCase):
         self.assertEqual(self.client.get("/pemilik/laporan/keuntungan/").status_code, 403)
 
 
+class DashboardTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-dashboard", password="Pass-owner-123!")
+        self.cashier = User.objects.create_user(username="kasir-dashboard", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.session = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        category = Category.objects.create(name="Dashboard")
+        self.product = Product.objects.create(sku="DASH-1", name="Produk Snapshot", category=category,
+            selling_price=Decimal("100.00"), average_cost=Decimal("20.00"), minimum_stock=1)
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=5, reason="Stok dashboard", user=self.cashier)
+        self.low_product = Product.objects.create(sku="DASH-LOW", name="Produk Stok Menipis", category=category,
+            minimum_stock=1)
+        self.client.force_login(self.owner)
+
+    def test_dashboard_menggunakan_metrik_laporan_snapshot_dan_mengecualikan_void(self):
+        completed, _ = create_sale(cart={str(self.product.pk): 2}, cash_session_id=self.session.pk,
+            cashier=self.cashier, cash_amount=Decimal("200"), qris_amount=Decimal("0"), idempotency_key=uuid.uuid4())
+        voided, _ = create_sale(cart={str(self.product.pk): 1}, cash_session_id=self.session.pk,
+            cashier=self.cashier, cash_amount=Decimal("100"), qris_amount=Decimal("0"), idempotency_key=uuid.uuid4())
+        Sale.objects.filter(pk=voided.pk).update(status=Sale.Status.VOID)
+        Expense.objects.create(date=timezone.localdate(), category="Operasional", amount=Decimal("15.00"),
+            description="Biaya uji", payment_method=Expense.PaymentMethod.NON_CASH, user=self.owner,
+            actor_username=self.owner.username)
+        self.product.refresh_from_db()
+        self.product.selling_price = Decimal("9999.00")
+        self.product.average_cost = Decimal("9999.00")
+        self.product.save(update_fields=("selling_price", "average_cost"))
+
+        dashboard = self.client.get("/")
+        profit = self.client.get("/pemilik/laporan/keuntungan/")
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertEqual(dashboard.context["net_sales"], profit.context["net_sales"])
+        self.assertEqual(dashboard.context["gross_profit"], profit.context["gross_profit"])
+        self.assertEqual(dashboard.context["operating_expenses"], profit.context["operating_expenses"])
+        self.assertEqual(dashboard.context["transaction_count"], 1)
+        self.assertEqual(dashboard.context["products_sold"], 2)
+        self.assertEqual(dashboard.context["best_seller"]["name"], "Produk Snapshot")
+        self.assertIn(self.low_product, dashboard.context["low_stock_products"])
+        self.assertEqual(dashboard.context["chart_data"][timezone.localtime(completed.created_at).hour], 1)
+        self.assertEqual(sum(dashboard.context["chart_data"]), 1)
+        self.assertContains(dashboard, "chart.js")
+        self.assertContains(dashboard, "Produk Snapshot")
+        self.assertNotContains(dashboard, "Rp9.999")
+
+    def test_dashboard_hanya_pemilik_dan_menu_dikelompokkan(self):
+        response = self.client.get("/")
+        for heading in ("Kasir", "Produk &amp; Stok", "Keuangan", "Laporan", "Pengaturan"):
+            self.assertContains(response, heading)
+        self.client.force_login(self.cashier)
+        denied = self.client.get("/")
+        self.assertEqual(denied.status_code, 403)
+        self.assertContains(self.client.get("/kasir/"), "Kasir")
+        self.assertNotContains(self.client.get("/kasir/"), "Laporan keuntungan")
+
+
 class StockReportTests(TestCase):
     def setUp(self):
         self.owner = User.objects.create_user(username="pemilik-laporan-stok", password="Pass-owner-123!")
@@ -922,7 +977,7 @@ class HalamanBerandaTests(TestCase):
         response = self.client.get("/")
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Sistem Kasir POS UMKM")
+        self.assertContains(response, "Dashboard Pemilik")
         self.assertContains(response, '<html lang="id">')
 
     def test_beranda_mengarahkan_pengguna_yang_belum_masuk(self):
@@ -977,7 +1032,7 @@ class UserModelTests(TestCase):
         client = Client()
 
         response = client.post("/masuk/", {"username": "kasir", "password": "KataSandi-kasir-123!"})
-        self.assertRedirects(response, "/")
+        self.assertRedirects(response, "/kasir/", fetch_redirect_response=False)
         self.assertTrue(client.session.get("_auth_user_id"))
 
         response = client.post("/keluar/")

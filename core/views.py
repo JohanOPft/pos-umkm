@@ -14,6 +14,7 @@ from django.contrib.auth.views import LoginView, LogoutView
 from django.core.exceptions import ValidationError
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.db import IntegrityError, transaction
 from django.db.models import F, Q, Sum
 from django.utils import timezone
@@ -370,13 +371,36 @@ class StoreProfileForm(forms.ModelForm):
         }
 
 
-@login_required
+@owner_required
 def beranda(request):
-    return render(request, "core/beranda.html")
+    today = timezone.localtime(timezone.now(), JAKARTA_TIME_ZONE).date()
+    report = _profit_metrics_for_period(today, today)
+    sales = list(report["sales"])
+    hourly_counts = [0] * 24
+    for sale in sales:
+        hourly_counts[timezone.localtime(sale.created_at, JAKARTA_TIME_ZONE).hour] += 1
+    best_sellers = report["best_sellers"]
+    return render(request, "core/beranda.html", {
+        "today": today,
+        "net_sales": report["net_sales"],
+        "transaction_count": len(sales),
+        "products_sold": sum(item["quantity"] for item in best_sellers),
+        "gross_profit": report["gross_profit"],
+        "operating_expenses": report["operating_expenses"],
+        "best_seller": best_sellers[0] if best_sellers else None,
+        "low_stock_products": _low_stock_products(),
+        "chart_labels": [f"{hour:02d}:00" for hour in range(24)],
+        "chart_data": hourly_counts,
+    })
 
 
 class AuditLoginView(LoginView):
     template_name = "registration/login.html"
+
+    def get_success_url(self):
+        if self.request.user.role == User.Role.CASHIER:
+            return reverse("point_of_sale")
+        return super().get_success_url()
 
     def form_valid(self, form):
         response = super().form_valid(form)
@@ -863,17 +887,28 @@ def profit_report(request):
         elif period == "custom":
             start, end = values.get("date_from"), values.get("date_to")
 
-    if valid and start and end:
-        start_at = timezone.make_aware(datetime.combine(start, time.min), JAKARTA_TIME_ZONE)
-        day_after_end = timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min), JAKARTA_TIME_ZONE)
-        sales = Sale.objects.filter(status=Sale.Status.COMPLETED, created_at__gte=start_at,
-            created_at__lt=day_after_end).prefetch_related("items").order_by("-created_at", "-pk")
-        operating_expenses = Expense.objects.filter(date__gte=start, date__lte=end).aggregate(
-            total=Sum("amount"))["total"] or Decimal("0.00")
-    else:
-        sales = Sale.objects.none()
-        operating_expenses = Decimal("0.00")
+    metrics = _profit_metrics_for_period(start, end) if valid and start and end else _empty_profit_metrics()
+    return render(request, "core/profit_report.html", {
+        "form": form, "valid": valid, "period": period, "date_from": start, "date_to": end,
+        **{key: value for key, value in metrics.items() if key != "sales"},
+    })
 
+
+def _empty_profit_metrics():
+    return {"sales": Sale.objects.none(), "net_sales": Decimal("0.00"),
+            "hpp_total": Decimal("0.00"), "gross_profit": Decimal("0.00"),
+            "operating_expenses": Decimal("0.00"), "net_profit": Decimal("0.00"),
+            "best_sellers": []}
+
+
+def _profit_metrics_for_period(start, end):
+    """Shared snapshot-based profitability calculation for reports and dashboard."""
+    start_at = timezone.make_aware(datetime.combine(start, time.min), JAKARTA_TIME_ZONE)
+    day_after_end = timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min), JAKARTA_TIME_ZONE)
+    sales = list(Sale.objects.filter(status=Sale.Status.COMPLETED, created_at__gte=start_at,
+        created_at__lt=day_after_end).prefetch_related("items").order_by("-created_at", "-pk"))
+    operating_expenses = Expense.objects.filter(date__gte=start, date__lte=end).aggregate(
+        total=Sum("amount"))["total"] or Decimal("0.00")
     net_sales = Decimal("0.00")
     hpp_total = Decimal("0.00")
     best_sellers = {}
@@ -907,12 +942,9 @@ def profit_report(request):
     ranked_products = sorted(best_sellers.values(), key=lambda product: (
         -product["quantity"], -product["revenue"], product["name"].casefold(), product["product_id"]
     ))
-    return render(request, "core/profit_report.html", {
-        "form": form, "valid": valid, "period": period, "date_from": start, "date_to": end,
-        "net_sales": net_sales, "hpp_total": hpp_total, "gross_profit": gross_profit,
-        "operating_expenses": operating_expenses, "net_profit": net_profit,
-        "best_sellers": ranked_products,
-    })
+    return {"sales": sales, "net_sales": net_sales, "hpp_total": hpp_total,
+            "gross_profit": gross_profit, "operating_expenses": operating_expenses,
+            "net_profit": net_profit, "best_sellers": ranked_products}
 
 
 @owner_required
@@ -1067,11 +1099,15 @@ def product_list(request):
 
 @owner_required
 def low_stock_list(request):
-    products = Product.objects.filter(
+    products = _low_stock_products()
+    return render(request, "core/low_stock.html", {"products": products})
+
+
+def _low_stock_products():
+    return Product.objects.filter(
         is_archived=False,
         stock__lte=F("minimum_stock"),
     ).select_related("category").order_by("stock", "name", "pk")
-    return render(request, "core/low_stock.html", {"products": products})
 
 
 def _warn_if_low_stock(request, product_id):

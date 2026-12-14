@@ -31,7 +31,7 @@
 - [x] 5.2 Laporan penjualan (FR-LP-02 s.d. 04; AC-11)
 - [x] 5.3 Laba dan produk terlaris (FR-LP-05, 07; AC-12; K-15)
 - [x] 5.4 Laporan stok dan nilai persediaan (FR-LP-08, 09; AC-09)
-- [ ] 5.5 Dashboard (FR-LP-01; AC-10)
+- [x] 5.5 Dashboard (FR-LP-01; AC-10)
 - [ ] 5.6 Ekspor PDF dan Excel (FR-EK-01, 02; AC-14)
 
 ## Fase 6: Pengujian dan deploy
