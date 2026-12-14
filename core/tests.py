@@ -14,7 +14,8 @@ from core.models import ActivityLog, CashSession, Category, Discount, PriceHisto
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, calculate_discount_amount,
                            calculate_expected_cash, open_cash_session, verify_special_discount_pin, create_sale,
-                           void_sale, close_cash_session, record_cash_entry, calculate_session_cash)
+                           void_sale, close_cash_session, record_cash_entry, calculate_session_cash,
+                           allocate_proportional_discount)
 from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal, format_rupiah_input
 from core.views import RupiahDecimalField, CheckoutPaymentForm, CashSessionOpenForm, CashSessionCloseForm, SpecialDiscountForm
 
@@ -89,6 +90,14 @@ class DiscountCalculationTests(SimpleTestCase):
         totals = calculate_cart_discounts([{"product": product, "quantity": 2}], {product.pk: rule})
         self.assertEqual(totals["product_discount"], Decimal("2000"))
         self.assertEqual(totals["total"], Decimal("0.00"))
+
+    def test_alokasi_diskon_largest_remainder_tepat_dua_desimal_dan_totalnya_akurat(self):
+        from types import SimpleNamespace
+        items = [SimpleNamespace(pk=1), SimpleNamespace(pk=2), SimpleNamespace(pk=3)]
+        shares = allocate_proportional_discount(Decimal("1.00"), items,
+            [Decimal("1"), Decimal("1"), Decimal("1")])
+        self.assertEqual(shares, [Decimal("0.34"), Decimal("0.33"), Decimal("0.33")])
+        self.assertEqual(sum(shares), Decimal("1.00"))
 
 
 class DiscountSettingsTests(TestCase):
@@ -773,6 +782,82 @@ class SalesReportTests(TestCase):
             created_at=datetime(2026, 5, 10, 17, 0, tzinfo=dt_timezone.utc))
         response = self.report("2026-05-10", "2026-05-10")
         self.assertEqual({row["sale"].pk for row in response.context["rows"]}, {before_midnight.pk})
+
+
+class ProfitReportTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-laba", password="Pass-owner-123!")
+        self.owner.set_owner_pin("654321")
+        self.owner.save(update_fields=("owner_pin_hash",))
+        self.cashier = User.objects.create_user(username="kasir-laba", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.session = open_cash_session(opening_balance=Decimal("100000"), user=self.cashier)
+        category = Category.objects.create(name="Uji laba")
+        self.tea = Product.objects.create(sku="PROFIT-TEA", name="Teh Snapshot", category=category,
+            selling_price=Decimal("100.00"), average_cost=Decimal("20.00"))
+        self.coffee = Product.objects.create(sku="PROFIT-COFFEE", name="Kopi Snapshot", category=category,
+            selling_price=Decimal("200.00"), average_cost=Decimal("70.00"))
+        for product in (self.tea, self.coffee):
+            apply_stock_movement(product_id=product.pk, movement_type=StockMovement.MovementType.OPENING,
+                quantity=10, reason="Stok uji laba", user=self.cashier)
+        Discount.objects.create(scope=Discount.Scope.TRANSACTION, kind=Discount.Kind.PERCENT,
+            value=Decimal("10"), is_active=True)
+        self.client.force_login(self.owner)
+
+    def create_sale(self, cart, payment, *, special=Decimal("0")):
+        sale, _ = create_sale(cart={str(key): quantity for key, quantity in cart.items()},
+            cash_session_id=self.session.pk, cashier=self.cashier, cash_amount=Decimal(payment),
+            qris_amount=Decimal("0"), idempotency_key=uuid.uuid4(), special_amount=special)
+        return sale
+
+    def test_laporan_keuntungan_dan_produk_terlaris_memakai_snapshot_diskon_expense_dan_void(self):
+        discounted_sale = self.create_sale({self.tea.pk: 1, self.coffee.pk: 1}, "265.00", special=Decimal("5"))
+        Discount.objects.filter(scope=Discount.Scope.TRANSACTION).update(is_active=False)
+        regular_sale = self.create_sale({self.tea.pk: 1}, "100.00")
+        void_sale_record = self.create_sale({self.coffee.pk: 1}, "200.00")
+        status, _ = void_sale(sale_id=void_sale_record.pk, user=self.cashier, pin="654321",
+            reason="Transaksi uji batal", refund_method=Sale.RefundMethod.CASH)
+        self.assertEqual(status, "ok")
+        today = timezone.localdate()
+        for entry_type, amount, method in (
+            ("expense", "25.00", Expense.PaymentMethod.CASH),
+            ("expense", "10.00", Expense.PaymentMethod.NON_CASH),
+            ("income", "500.00", Income.PaymentMethod.CASH),
+        ):
+            record_cash_entry(entry_type=entry_type, entry_date=today, category="Operasional",
+                amount=Decimal(amount), description="Uji laporan laba", payment_method=method, user=self.owner)
+
+        for product in (self.tea, self.coffee):
+            product.refresh_from_db()
+            product.selling_price = Decimal("9999.00")
+            product.average_cost = Decimal("9999.00")
+            product.save(update_fields=("selling_price", "average_cost"))
+
+        response = self.client.get("/pemilik/laporan/keuntungan/", {
+            "period": "custom", "date_from": today.isoformat(), "date_to": today.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["net_sales"], Decimal("365.00"))
+        self.assertEqual(response.context["hpp_total"], Decimal("110.00"))
+        self.assertEqual(response.context["gross_profit"], Decimal("255.00"))
+        self.assertEqual(response.context["operating_expenses"], Decimal("35.00"))
+        self.assertEqual(response.context["net_profit"], Decimal("220.00"))
+        products = {product["name"]: product for product in response.context["best_sellers"]}
+        self.assertEqual(products["Teh Snapshot"]["quantity"], 2)
+        self.assertEqual(products["Teh Snapshot"]["revenue"], Decimal("188.33"))
+        self.assertEqual(products["Teh Snapshot"]["hpp"], Decimal("40.00"))
+        self.assertEqual(products["Teh Snapshot"]["gross_profit"], Decimal("148.33"))
+        self.assertEqual(products["Kopi Snapshot"]["quantity"], 1)
+        self.assertEqual(products["Kopi Snapshot"]["revenue"], Decimal("176.67"))
+        self.assertEqual(products["Kopi Snapshot"]["gross_profit"], Decimal("106.67"))
+        self.assertEqual(sum(p["gross_profit"] for p in products.values()), response.context["gross_profit"])
+        self.assertEqual(sum(p["revenue"] for p in products.values()), response.context["net_sales"])
+        self.assertNotContains(response, "Rp9.999,00")
+        self.assertContains(response, "Teh Snapshot")
+        self.assertContains(response, "Kopi Snapshot")
+
+    def test_laporan_laba_hanya_bisa_dibuka_pemilik(self):
+        self.client.force_login(self.cashier)
+        self.assertEqual(self.client.get("/pemilik/laporan/keuntungan/").status_code, 403)
 
 
 class HalamanBerandaTests(TestCase):

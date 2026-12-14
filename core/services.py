@@ -1,7 +1,7 @@
 """Business services for inventory changes."""
 
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 import uuid
 import secrets
 
@@ -68,6 +68,44 @@ def calculate_cart_discounts(cart_items, product_discounts, transaction_discount
         "special_discount": special_discount_amount,
         "total": total,
     }
+
+
+def allocate_proportional_discount(amount, items, weights):
+    """Allocate a stored discount to lines in cents using largest remainders.
+
+    Ties are resolved by item primary key (then input order), ensuring that
+    apportioned line totals add back to the original transaction discount.
+    """
+    amount = Decimal(amount).quantize(Decimal("0.01"))
+    if amount < 0:
+        raise ValidationError("Diskon yang dialokasikan tidak boleh negatif.")
+    if len(items) != len(weights):
+        raise ValueError("Jumlah item dan bobot alokasi harus sama.")
+    if not items:
+        if amount:
+            raise ValidationError("Diskon tidak dapat dialokasikan tanpa item transaksi.")
+        return []
+    weights = [max(Decimal("0"), Decimal(weight)) for weight in weights]
+    total_weight = sum(weights, Decimal("0"))
+    if amount == 0:
+        return [Decimal("0.00") for _ in items]
+    if total_weight <= 0:
+        raise ValidationError("Diskon tidak dapat dialokasikan karena nilai item nol.")
+
+    shares = []
+    fractions = []
+    for weight in weights:
+        exact_share = amount * weight / total_weight
+        rounded_down = exact_share.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        shares.append(rounded_down)
+        fractions.append(exact_share - rounded_down)
+    cents_left = int(((amount - sum(shares, Decimal("0"))) * 100).to_integral_value())
+    order = sorted(range(len(items)), key=lambda index: (
+        -fractions[index], getattr(items[index], "pk", None) or index, index
+    ))
+    for index in order[:cents_left]:
+        shares[index] += Decimal("0.01")
+    return shares
 
 
 @transaction.atomic

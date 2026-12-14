@@ -15,7 +15,7 @@ from django.core.exceptions import ValidationError
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.db import IntegrityError, transaction
-from django.db.models import F, Q
+from django.db.models import F, Q, Sum
 from django.utils import timezone
 
 from core.audit import log_activity
@@ -25,7 +25,7 @@ from core.models import Income, Expense
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, close_cash_session, open_cash_session, record_cash_entry,
-                           calculate_session_cash,
+                           calculate_session_cash, allocate_proportional_discount,
                            verify_special_discount_pin, create_sale, void_sale)
 from core.templatetags.rupiah import format_rupiah, format_rupiah_input
 
@@ -830,6 +830,84 @@ def sales_report(request):
         "form": form, "rows": rows, "valid": valid, "period": period,
         "date_from": start, "date_to": end, "net_sales": net_sales,
         "total_discounts": total_discounts, "completed_count": completed_count, "void_count": void_count,
+    })
+
+
+@owner_required
+def profit_report(request):
+    form = SalesReportFilterForm(request.GET or None)
+    if request.GET:
+        valid = form.is_valid()
+        values = form.cleaned_data if valid else {}
+        period = values.get("period")
+    else:
+        valid = True
+        values = {"period": "daily"}
+        period = "daily"
+
+    today = timezone.localtime(timezone.now(), JAKARTA_TIME_ZONE).date()
+    start = end = None
+    if valid:
+        if period == "daily":
+            start = end = today
+        elif period == "weekly":
+            start = today - timedelta(days=today.weekday())
+            end = start + timedelta(days=6)
+        elif period == "monthly":
+            start = today.replace(day=1)
+            end = today.replace(day=monthrange(today.year, today.month)[1])
+        elif period == "custom":
+            start, end = values.get("date_from"), values.get("date_to")
+
+    if valid and start and end:
+        start_at = timezone.make_aware(datetime.combine(start, time.min), JAKARTA_TIME_ZONE)
+        day_after_end = timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min), JAKARTA_TIME_ZONE)
+        sales = Sale.objects.filter(status=Sale.Status.COMPLETED, created_at__gte=start_at,
+            created_at__lt=day_after_end).prefetch_related("items").order_by("-created_at", "-pk")
+        operating_expenses = Expense.objects.filter(date__gte=start, date__lte=end).aggregate(
+            total=Sum("amount"))["total"] or Decimal("0.00")
+    else:
+        sales = Sale.objects.none()
+        operating_expenses = Decimal("0.00")
+
+    net_sales = Decimal("0.00")
+    hpp_total = Decimal("0.00")
+    best_sellers = {}
+    for sale in sales:
+        items = sorted(sale.items.all(), key=lambda item: item.pk)
+        transaction_allocations = allocate_proportional_discount(
+            sale.transaction_discount, items, [item.line_total for item in items]
+        )
+        after_transaction = [item.line_total - discount
+                             for item, discount in zip(items, transaction_allocations)]
+        special_allocations = allocate_proportional_discount(
+            sale.special_discount, items, after_transaction
+        )
+        net_sales += sale.total
+        for item, transaction_share, special_share in zip(items, transaction_allocations, special_allocations):
+            item_revenue = item.line_total - transaction_share - special_share
+            item_hpp = Decimal(item.quantity) * item.average_cost_snapshot
+            hpp_total += item_hpp
+            product = best_sellers.setdefault(item.product_id, {
+                "product_id": item.product_id, "name": item.product_name,
+                "quantity": 0, "revenue": Decimal("0.00"),
+                "hpp": Decimal("0.00"), "gross_profit": Decimal("0.00"),
+            })
+            product["quantity"] += item.quantity
+            product["revenue"] += item_revenue
+            product["hpp"] += item_hpp
+            product["gross_profit"] += item_revenue - item_hpp
+
+    gross_profit = net_sales - hpp_total
+    net_profit = gross_profit - operating_expenses
+    ranked_products = sorted(best_sellers.values(), key=lambda product: (
+        -product["quantity"], -product["revenue"], product["name"].casefold(), product["product_id"]
+    ))
+    return render(request, "core/profit_report.html", {
+        "form": form, "valid": valid, "period": period, "date_from": start, "date_to": end,
+        "net_sales": net_sales, "hpp_total": hpp_total, "gross_profit": gross_profit,
+        "operating_expenses": operating_expenses, "net_profit": net_profit,
+        "best_sellers": ranked_products,
     })
 
 

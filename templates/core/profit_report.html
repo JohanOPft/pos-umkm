@@ -1,0 +1,36 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+{% block title %}Laporan keuntungan | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">Laporan keuntungan dan produk terlaris</h1>
+<form method="get" class="card card-body mb-4"><div class="row g-3 align-items-end">
+  <div class="col-md-4"><label class="form-label" for="{{ form.period.id_for_label }}">{{ form.period.label }}</label>{{ form.period }}</div>
+  <div class="col-md-3"><label class="form-label" for="{{ form.date_from.id_for_label }}">{{ form.date_from.label }}</label>{{ form.date_from }}{{ form.date_from.errors }}</div>
+  <div class="col-md-3"><label class="form-label" for="{{ form.date_to.id_for_label }}">{{ form.date_to.label }}</label>{{ form.date_to }}{{ form.date_to.errors }}</div>
+  <div class="col-md-2"><button class="btn btn-primary w-100">Tampilkan</button></div>
+</div>
+<div class="form-text mt-2">Periode mengikuti zona waktu Asia/Jakarta. Isi tanggal awal dan akhir untuk memilih rentang tertentu.</div>
+</form>
+{% if valid %}
+<p class="text-secondary">Periode: {{ date_from|date:"d/m/Y" }} – {{ date_to|date:"d/m/Y" }} (Asia/Jakarta)</p>
+<div class="row g-3 mb-4">
+  <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Penjualan bersih</span><strong>Rp{{ net_sales|rupiah_decimal }}</strong></div></div>
+  <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">HPP snapshot</span><strong>Rp{{ hpp_total|rupiah_decimal }}</strong></div></div>
+  <div class="col-md-4"><div class="card card-body h-100"><span class="text-secondary">Laba kotor</span><strong>Rp{{ gross_profit|rupiah_decimal }}</strong><small>Penjualan bersih − HPP snapshot</small></div></div>
+  <div class="col-md-6"><div class="card card-body h-100"><span class="text-secondary">Pengeluaran operasional</span><strong>Rp{{ operating_expenses|rupiah_decimal }}</strong><small>Mencakup catatan tunai dan non-tunai</small></div></div>
+  <div class="col-md-6"><div class="card card-body h-100"><span class="text-secondary">Laba bersih sederhana</span><strong>Rp{{ net_profit|rupiah_decimal }}</strong><small>Laba kotor − pengeluaran operasional</small></div></div>
+</div>
+<h2 class="h4">Produk terlaris</h2>
+<div class="table-responsive card"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Produk</th><th class="text-end">Jumlah terjual</th><th class="text-end">Omzet bersih</th><th class="text-end">HPP snapshot</th><th class="text-end">Laba kotor</th></tr></thead>
+  <tbody>{% for product in best_sellers %}<tr>
+    <td>{{ product.name }}</td><td class="text-end">{{ product.quantity }}</td>
+    <td class="text-end">Rp{{ product.revenue|rupiah_decimal }}</td><td class="text-end">Rp{{ product.hpp|rupiah_decimal }}</td>
+    <td class="text-end">Rp{{ product.gross_profit|rupiah_decimal }}</td>
+  </tr>{% empty %}<tr><td colspan="5" class="text-center text-secondary py-4">Tidak ada penjualan selesai pada periode ini.</td></tr>{% endfor %}</tbody>
+  <tfoot><tr class="fw-bold"><td>Total</td><td class="text-end">—</td><td class="text-end">Rp{{ net_sales|rupiah_decimal }}</td>
+    <td class="text-end">Rp{{ hpp_total|rupiah_decimal }}</td><td class="text-end">Rp{{ gross_profit|rupiah_decimal }}</td></tr></tfoot>
+</table></div>
+<p class="text-secondary mt-3 mb-0">Transaksi void tidak dihitung. Diskon transaksi dan diskon khusus dibagi proporsional ke item setelah diskon sebelumnya agar omzet dan laba item tetap cocok dengan total transaksi.</p>
+{% endif %}
+{% endblock %}
