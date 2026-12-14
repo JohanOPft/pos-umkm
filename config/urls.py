@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.urls import path
 
-from core.views import (AuditLoginView, AuditLogoutView, activity_log, beranda, cash_session, point_of_sale, sale_receipt, store_settings,
+from core.views import (AuditLoginView, AuditLogoutView, activity_log, beranda, cash_session, point_of_sale, sale_receipt, store_settings, sale_history, sale_detail,
                         category_archive, category_create, category_edit, category_list, discount_settings)
 from core.views import (product_activate, product_archive, product_create, product_edit,
                         product_barcode_label, product_list, product_price_history)
@@ -16,6 +16,8 @@ urlpatterns = [
     path("kasir/sesi/", cash_session, name="cash_session"),
     path("kasir/", point_of_sale, name="point_of_sale"),
     path("kasir/transaksi/<int:sale_id>/struk/", sale_receipt, name="sale_receipt"),
+    path("kasir/riwayat/", sale_history, name="sale_history"),
+    path("kasir/riwayat/<int:sale_id>/", sale_detail, name="sale_detail"),
     path("pemilik/diskon/", discount_settings, name="discount_settings"),
     path("pemilik/pengaturan-toko/", store_settings, name="store_settings"),
     path("pemilik/kategori/", category_list, name="category_list"),

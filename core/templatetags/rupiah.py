@@ -27,5 +27,16 @@ def format_rupiah_decimal(value):
     return f"-{formatted}" if amount < 0 else formatted
 
 
+def format_rupiah_input(value):
+    """Format a payment input with Indonesian separators and no redundant ,00."""
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return ""
+    if amount == amount.to_integral_value():
+        return str(int(amount))
+    return format_rupiah_decimal(amount)
+
+
 register.filter("rupiah", format_rupiah)
 register.filter("rupiah_decimal", format_rupiah_decimal)

@@ -11,6 +11,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from core.audit import log_activity
 from core.models import CashSession, Discount, Payment, Product, Sale, SaleItem, StockMovement
 
 
@@ -141,10 +142,10 @@ def close_cash_session(*, session_id, physical_cash, user, cash_sales_net=Decima
     physical = Decimal(physical_cash)
     if physical < 0:
         raise ValidationError({"physical_cash": "Uang fisik tidak boleh negatif."})
-    cash_sales_net = Sale.objects.filter(cash_session=session).aggregate(
+    cash_sales_net = Sale.objects.filter(cash_session=session, status=Sale.Status.COMPLETED).aggregate(
         total=Sum("payments__amount", filter=Q(payments__method=Payment.Method.CASH)),
     )["total"] or Decimal("0.00")
-    cash_sales_net -= Sale.objects.filter(cash_session=session).aggregate(total=Sum("change"))["total"] or Decimal("0.00")
+    cash_sales_net -= Sale.objects.filter(cash_session=session, status=Sale.Status.COMPLETED).aggregate(total=Sum("change"))["total"] or Decimal("0.00")
     expected = calculate_expected_cash(session.opening_balance, cash_sales_net)
     session.expected_balance = expected
     session.physical_cash = physical
@@ -222,6 +223,66 @@ def create_sale(*, cart, cash_session_id, cashier, cash_amount, qris_amount, ide
             quantity=-quantity, reason="Penjualan", reference=sale.number, user=cashier,
             idempotency_key=uuid.uuid5(idempotency_key, str(product.pk)))
     return sale, True
+
+
+@transaction.atomic
+def void_sale(*, sale_id, user, pin, reason, refund_method):
+    """Void one completed sale and restore inventory and weighted cost atomically."""
+    reason = reason.strip() if isinstance(reason, str) else ""
+    if not reason:
+        raise ValidationError({"reason": "Alasan pembatalan wajib diisi."})
+    if len(reason) > 255:
+        raise ValidationError({"reason": "Alasan maksimal 255 karakter."})
+    if refund_method not in Sale.RefundMethod.values:
+        raise ValidationError({"refund_method": "Metode pengembalian tidak valid."})
+    if not getattr(user, "is_authenticated", False) or user.pk is None:
+        raise ValidationError({"user": "Pengguna yang masuk wajib dicatat."})
+
+    sale = Sale.objects.select_for_update().get(pk=sale_id)
+    if sale.status == Sale.Status.VOID:
+        raise ValidationError("Transaksi sudah dibatalkan.")
+    session = CashSession.objects.select_for_update().get(pk=sale.cash_session_id)
+    if not session.is_open:
+        raise ValidationError("Transaksi hanya dapat dibatalkan selama sesi kasirnya masih terbuka.")
+
+    pin_status, approving_owner = verify_special_discount_pin(login_user_id=user.pk, pin=pin)
+    if pin_status != "ok":
+        return pin_status, None
+
+    items = list(sale.items.select_related("product").order_by("product_id", "pk"))
+    for item in items:
+        product = Product.objects.select_for_update().get(pk=item.product_id)
+        previous_stock = product.stock
+        previous_average_cost = product.average_cost
+        movement = apply_stock_movement(
+            product_id=product.pk,
+            movement_type=StockMovement.MovementType.VOID,
+            quantity=item.quantity,
+            reason=reason,
+            reference=f"void:{sale.number}",
+            user=user,
+            idempotency_key=uuid.uuid5(uuid.NAMESPACE_URL, f"pos-umkm:void:{sale.pk}:{item.pk}"),
+        )
+        weighted_value = Decimal(previous_stock) * previous_average_cost
+        weighted_value += Decimal(item.quantity) * item.average_cost_snapshot
+        new_average_cost = (weighted_value / Decimal(movement.stock_after)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        product.refresh_from_db()
+        product.average_cost = new_average_cost
+        product.save(update_fields=("average_cost",))
+
+    sale.status = Sale.Status.VOID
+    sale.void_reason = reason
+    sale.voided_at = timezone.now()
+    sale.voided_by = user
+    sale.void_approved_by = approving_owner
+    sale.refund_method = refund_method
+    sale.save(update_fields=("status", "void_reason", "voided_at", "voided_by", "void_approved_by", "refund_method"))
+    log_activity(user=user, activity="kasir.transaksi.void", object_type="transaksi", object_id=sale.pk,
+                 changes={"nomor": sale.number, "alasan": reason, "metode_pengembalian": sale.get_refund_method_display(),
+                          "disetujui_oleh": approving_owner.username})
+    return "ok", approving_owner
 
 
 @transaction.atomic

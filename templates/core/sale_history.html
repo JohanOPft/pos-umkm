@@ -1,0 +1,25 @@
+{% extends "core/layout.html" %}
+{% load rupiah %}
+{% block title %}Riwayat transaksi | POS UMKM{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">Riwayat transaksi</h1>
+<form method="get" class="card card-body mb-3">
+  <div class="row g-3 align-items-end">
+    <div class="col-md-3"><label class="form-label" for="{{ form.number.id_for_label }}">{{ form.number.label }}</label>{{ form.number }}</div>
+    <div class="col-md-2"><label class="form-label" for="{{ form.date_from.id_for_label }}">{{ form.date_from.label }}</label>{{ form.date_from }}</div>
+    <div class="col-md-2"><label class="form-label" for="{{ form.date_to.id_for_label }}">{{ form.date_to.label }}</label>{{ form.date_to }}{{ form.date_to.errors }}</div>
+    <div class="col-md-3"><label class="form-label" for="{{ form.cashier.id_for_label }}">{{ form.cashier.label }}</label>{{ form.cashier }}</div>
+    <div class="col-md-2"><button class="btn btn-primary w-100">Cari</button></div>
+  </div>
+</form>
+<div class="table-responsive card"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Nomor</th><th>Tanggal</th><th>Kasir</th><th class="text-end">Total</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for sale in sales %}<tr>
+    <td>{{ sale.number }}</td><td>{{ sale.created_at|date:"d/m/Y H:i" }}</td><td>{{ sale.cashier.username }}</td>
+    <td class="text-end">Rp{{ sale.total|rupiah }}</td><td>{% if sale.status == "void" %}<span class="badge text-bg-secondary">Dibatalkan</span>{% else %}<span class="badge text-bg-success">Selesai</span>{% endif %}</td>
+    <td><a class="btn btn-sm btn-outline-primary" href="{% url 'sale_detail' sale.pk %}">Detail</a></td>
+  </tr>{% empty %}<tr><td colspan="6" class="text-center text-secondary py-4">Tidak ada transaksi yang cocok.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}

@@ -1,4 +1,5 @@
 from decimal import Decimal, ROUND_HALF_UP
+from datetime import datetime, time, timedelta
 
 from django.contrib.auth import get_user_model
 import secrets
@@ -20,8 +21,8 @@ from core.models import ActivityLog, CashSession, Category, Discount, PriceHisto
 from core.permissions import owner_or_cashier_required, owner_required, stock_in_required
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, close_cash_session, open_cash_session,
-                           verify_special_discount_pin, create_sale)
-from core.templatetags.rupiah import format_rupiah
+                           verify_special_discount_pin, create_sale, void_sale)
+from core.templatetags.rupiah import format_rupiah, format_rupiah_input
 
 
 class RupiahDecimalField(forms.DecimalField):
@@ -212,6 +213,37 @@ class CheckoutPaymentForm(forms.Form):
         min_value=Decimal("0"), widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
     idempotency_key = forms.UUIDField(widget=forms.HiddenInput())
     qris_confirmed = forms.BooleanField(required=False)
+
+
+class SaleHistoryFilterForm(forms.Form):
+    number = forms.CharField(label="Nomor transaksi", required=False,
+        widget=forms.TextInput(attrs={"class": "form-control", "placeholder": "Cari nomor"}))
+    date_from = forms.DateField(label="Dari tanggal", required=False, input_formats=("%Y-%m-%d",),
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+    date_to = forms.DateField(label="Sampai tanggal", required=False, input_formats=("%Y-%m-%d",),
+        widget=forms.DateInput(attrs={"class": "form-control", "type": "date"}))
+    cashier = forms.ModelChoiceField(label="Kasir", required=False, queryset=User.objects.none(),
+        widget=forms.Select(attrs={"class": "form-select"}))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["cashier"].queryset = User.objects.filter(sales__isnull=False).distinct().order_by("username")
+        self.fields["cashier"].empty_label = "Semua kasir"
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("date_from") and cleaned.get("date_to") and cleaned["date_from"] > cleaned["date_to"]:
+            self.add_error("date_to", "Tanggal akhir tidak boleh lebih awal dari tanggal awal.")
+        return cleaned
+
+
+class SaleVoidForm(forms.Form):
+    reason = forms.CharField(label="Alasan pembatalan", max_length=255,
+        widget=forms.Textarea(attrs={"class": "form-control", "rows": 3}))
+    pin = forms.CharField(label="PIN Pemilik", max_length=32,
+        widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "off"}))
+    refund_method = forms.ChoiceField(label="Metode pengembalian", choices=Sale.RefundMethod.choices,
+        widget=forms.Select(attrs={"class": "form-select"}))
 
 
 class CartItemForm(forms.Form):
@@ -549,10 +581,10 @@ def point_of_sale(request):
         sale_key = str(uuid.uuid4())
         request.session["sale_idempotency_key"] = sale_key
     if checkout_form is None:
-        checkout_form = CheckoutPaymentForm(initial={"cash_amount": breakdown["total"], "qris_amount": 0,
+        checkout_form = CheckoutPaymentForm(initial={"cash_amount": format_rupiah_input(breakdown["total"]), "qris_amount": 0,
                                                      "idempotency_key": sale_key})
     elif not checkout_form.is_bound:
-        checkout_form = CheckoutPaymentForm(initial={"cash_amount": breakdown["total"], "qris_amount": 0,
+        checkout_form = CheckoutPaymentForm(initial={"cash_amount": format_rupiah_input(breakdown["total"]), "qris_amount": 0,
                                                      "idempotency_key": sale_key})
     return render(request, "core/point_of_sale.html", {
         "results": results, "query": query, "items": items, "subtotal": breakdown["subtotal"],
@@ -575,6 +607,61 @@ def sale_receipt(request, sale_id):
     profile, _ = StoreProfile.objects.get_or_create(pk=1)
     return render(request, "core/receipt.html", {"sale": sale, "receipt_width": width, "received": received,
                                                    "store_profile": profile})
+
+
+@owner_or_cashier_required
+def sale_history(request):
+    form = SaleHistoryFilterForm(request.GET or None)
+    sales = Sale.objects.select_related("cashier", "cash_session").prefetch_related("payments").order_by("-created_at", "-pk")
+    if form.is_bound and form.is_valid():
+        values = form.cleaned_data
+        if values["number"]:
+            sales = sales.filter(number__icontains=values["number"].strip())
+        if values["date_from"]:
+            day_start = timezone.make_aware(datetime.combine(values["date_from"], time.min))
+            sales = sales.filter(created_at__gte=day_start)
+        if values["date_to"]:
+            day_after_end = timezone.make_aware(datetime.combine(values["date_to"] + timedelta(days=1), time.min))
+            sales = sales.filter(created_at__lt=day_after_end)
+        if values["cashier"]:
+            sales = sales.filter(cashier=values["cashier"])
+    return render(request, "core/sale_history.html", {"form": form, "sales": sales[:200]})
+
+
+@owner_or_cashier_required
+def sale_detail(request, sale_id):
+    sale = get_object_or_404(Sale.objects.select_related("cashier", "cash_session", "voided_by", "void_approved_by")
+                             .prefetch_related("items", "payments"), pk=sale_id)
+    void_form = SaleVoidForm(request.POST or None)
+    if request.method == "POST":
+        if void_form.is_valid():
+            try:
+                status, approver = void_sale(
+                    sale_id=sale.pk, user=request.user, pin=void_form.cleaned_data["pin"],
+                    reason=void_form.cleaned_data["reason"], refund_method=void_form.cleaned_data["refund_method"],
+                )
+            except ValidationError as error:
+                messages.error(request, error.messages[0] if hasattr(error, "messages") else str(error))
+            else:
+                if status == "ok":
+                    messages.success(request, f"Transaksi {sale.number} dibatalkan dengan persetujuan {approver.username}.")
+                    return redirect("sale_detail", sale_id=sale.pk)
+                if status == "locked":
+                    log_activity(user=request.user, activity="kasir.void.pin.akun_dikunci",
+                                 object_type="void", object_id=sale.pk,
+                                 changes={"percobaan_gagal": 5, "durasi_kunci_menit": 15})
+                    messages.error(request, "Akun dikunci 15 menit karena terlalu banyak percobaan PIN yang salah.")
+                else:
+                    request.user.refresh_from_db(fields=("discount_pin_failed_attempts",))
+                    log_activity(user=request.user, activity="kasir.void.pin_gagal", object_type="void",
+                                 object_id=sale.pk,
+                                 changes={"percobaan_gagal": request.user.discount_pin_failed_attempts})
+                    messages.error(request, "PIN Pemilik salah. Transaksi belum dibatalkan.")
+        else:
+            messages.error(request, "Periksa alasan, PIN, dan metode pengembalian.")
+    sale.refresh_from_db()
+    return render(request, "core/sale_detail.html", {"sale": sale, "void_form": void_form,
+        "can_void": sale.status == Sale.Status.COMPLETED and sale.cash_session.is_open})
 
 
 def _change_cart_quantity(cart, product_id, quantity, *, replace=False):

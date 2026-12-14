@@ -132,6 +132,14 @@ class CashSession(models.Model):
 
 
 class Sale(models.Model):
+    class Status(models.TextChoices):
+        COMPLETED = "completed", "Selesai"
+        VOID = "void", "Dibatalkan"
+
+    class RefundMethod(models.TextChoices):
+        CASH = "cash", "Tunai"
+        QRIS = "qris", "QRIS"
+
     number = models.CharField(max_length=32, unique=True)
     idempotency_key = models.UUIDField(unique=True)
     cash_session = models.ForeignKey(CashSession, on_delete=models.PROTECT, related_name="sales")
@@ -143,6 +151,14 @@ class Sale(models.Model):
     special_discount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     total = models.DecimalField(max_digits=14, decimal_places=2)
     change = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.COMPLETED, db_index=True)
+    void_reason = models.CharField(max_length=255, blank=True)
+    voided_at = models.DateTimeField(null=True, blank=True)
+    voided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
+                                  related_name="sales_voided")
+    void_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
+                                         related_name="sales_void_approved")
+    refund_method = models.CharField(max_length=8, choices=RefundMethod.choices, blank=True)
 
 
 class SaleItem(models.Model):

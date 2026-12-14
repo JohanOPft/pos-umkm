@@ -11,8 +11,9 @@ from core.barcodes import code39_svg
 from core.models import ActivityLog, CashSession, Category, Discount, PriceHistory, Product, StockMovement, Sale, SaleItem, Payment, StoreProfile
 from core.services import (InsufficientStockError, apply_stock_movement,
                            calculate_cart_discounts, calculate_discount_amount,
-                           calculate_expected_cash, open_cash_session, verify_special_discount_pin, create_sale)
-from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal
+                           calculate_expected_cash, open_cash_session, verify_special_discount_pin, create_sale,
+                           void_sale, close_cash_session)
+from core.templatetags.rupiah import format_rupiah, format_rupiah_decimal, format_rupiah_input
 from core.views import RupiahDecimalField, CheckoutPaymentForm, CashSessionOpenForm, CashSessionCloseForm, SpecialDiscountForm
 
 User = get_user_model()
@@ -25,6 +26,10 @@ class RupiahFormattingTests(SimpleTestCase):
 
     def test_desimal_hpp_tetap_ditampilkan(self):
         self.assertEqual(format_rupiah_decimal(Decimal("100000.20")), "100.000,20")
+
+    def test_nominal_awal_pembayaran_tidak_menampilkan_desimal_titik(self):
+        self.assertEqual(format_rupiah_input(Decimal("3500.00")), "3500")
+        self.assertEqual(format_rupiah_input(Decimal("3500.50")), "3.500,50")
 
 
 class DiscountCalculationTests(SimpleTestCase):
@@ -39,6 +44,10 @@ class DiscountCalculationTests(SimpleTestCase):
         self.assertTrue(form.is_valid(), form.errors)
         self.assertEqual(form.cleaned_data["cash_amount"], Decimal("0"))
         self.assertEqual(form.cleaned_data["qris_amount"], Decimal("3500"))
+        decimal_dot = CheckoutPaymentForm({"cash_amount": "3500.00", "qris_amount": "", "idempotency_key": str(uuid.uuid4())})
+        self.assertTrue(decimal_dot.is_valid(), decimal_dot.errors)
+        self.assertEqual(decimal_dot.cleaned_data["cash_amount"], Decimal("3500.00"))
+        self.assertNotEqual(decimal_dot.cleaned_data["cash_amount"], Decimal("350000"))
         for invalid in ("abc", "Rp3.500", "-1"):
             form = CheckoutPaymentForm({"cash_amount": invalid, "qris_amount": "", "idempotency_key": str(uuid.uuid4())})
             self.assertFalse(form.is_valid())
@@ -348,6 +357,22 @@ class PointOfSaleCartTests(TestCase):
         self.assertRedirects(response, f"/kasir/transaksi/{Sale.objects.get().pk}/struk/")
         self.assertEqual(Sale.objects.get().payments.get().method, Payment.Method.QRIS)
 
+    def test_tunai_awal_harga_3500_tampil_tanpa_desimal_dan_format_3500_dot_00_aman(self):
+        self.open_register()
+        self.product.refresh_from_db()
+        self.product.selling_price = Decimal("3500.00")
+        self.product.save()
+        self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
+        response = self.client.get("/kasir/")
+        self.assertContains(response, 'name="cash_amount"')
+        self.assertContains(response, 'value="3500"')
+        self.assertNotContains(response, 'value="3500.00"')
+        response = self.client.post("/kasir/", {"action": "checkout", "idempotency_key": str(uuid.uuid4()),
+            "cash_amount": "3500.00", "qris_amount": "0"})
+        self.assertRedirects(response, f"/kasir/transaksi/{Sale.objects.get().pk}/struk/")
+        self.assertEqual(Sale.objects.get().total, Decimal("3500.00"))
+        self.assertEqual(Sale.objects.get().payments.get().amount, Decimal("3500.00"))
+
     def test_input_checkout_tidak_valid_menampilkan_pesan_indonesia(self):
         self.open_register()
         self.client.post("/kasir/", {"action": "add", "product_id": self.product.pk, "quantity": 1})
@@ -415,6 +440,133 @@ class PointOfSaleCartTests(TestCase):
         session = CashSession.objects.get()
         self.assertEqual(session.expected_balance, Decimal("62500.00"))
         self.assertEqual(session.difference, Decimal("0.00"))
+
+
+class SaleHistoryAndVoidTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username="pemilik-void", password="Pass-owner-123!")
+        self.owner.set_owner_pin("654321")
+        self.owner.save(update_fields=("owner_pin_hash",))
+        self.cashier = User.objects.create_user(username="kasir-void", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.session = open_cash_session(opening_balance=Decimal("50000"), user=self.cashier)
+        category = Category.objects.create(name="Uji void")
+        self.product = Product.objects.create(sku="VOID-1", name="Produk Void", category=category,
+            selling_price=Decimal("10000.00"), average_cost=Decimal("4000.00"))
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.OPENING,
+            quantity=5, reason="Stok uji", user=self.cashier)
+        self.sale = self.make_sale()
+        self.client.force_login(self.cashier)
+
+    def make_sale(self, *, cashier=None, idempotency_key=None):
+        sale, _ = create_sale(cart={str(self.product.pk): 1}, cash_session_id=self.session.pk,
+            cashier=cashier or self.cashier, cash_amount=Decimal("10000"), qris_amount=Decimal("0"),
+            idempotency_key=idempotency_key or uuid.uuid4())
+        return sale
+
+    def test_riwayat_filter_nomor_tanggal_kasir_detail_dan_cetak_ulang(self):
+        owner_sale = self.make_sale(cashier=self.owner)
+        response = self.client.get("/kasir/riwayat/", {"number": self.sale.number})
+        self.assertContains(response, self.sale.number)
+        self.assertNotContains(response, owner_sale.number)
+        response = self.client.get("/kasir/riwayat/", {"date_from": self.sale.created_at.date().isoformat(),
+            "date_to": self.sale.created_at.date().isoformat()})
+        self.assertContains(response, owner_sale.number)
+        response = self.client.get("/kasir/riwayat/", {"cashier": self.owner.pk})
+        self.assertContains(response, owner_sale.number)
+        self.assertNotContains(response, self.sale.number)
+        response = self.client.get(f"/kasir/riwayat/{self.sale.pk}/")
+        self.assertContains(response, "Produk Void")
+        self.assertContains(response, "Cetak ulang struk")
+        self.assertContains(response, f"/kasir/transaksi/{self.sale.pk}/struk/?width=58")
+
+    def test_alasan_void_wajib_dan_void_tidak_menghapus_transaksi(self):
+        response = self.client.post(f"/kasir/riwayat/{self.sale.pk}/", {
+            "reason": "", "pin": "654321", "refund_method": Sale.RefundMethod.CASH,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Sale.objects.count(), 1)
+        self.assertEqual(StockMovement.objects.filter(movement_type=StockMovement.MovementType.VOID).count(), 0)
+        self.assertEqual(Sale.objects.get().status, Sale.Status.COMPLETED)
+
+    def test_pin_salah_dibatasi_dengan_counter_yang_sama_dan_tidak_void(self):
+        for index in range(4):
+            status, _ = void_sale(sale_id=self.sale.pk, user=self.cashier, pin="000000", reason="Salah PIN",
+                                  refund_method=Sale.RefundMethod.CASH)
+            self.assertEqual(status, "invalid")
+        status, _ = void_sale(sale_id=self.sale.pk, user=self.cashier, pin="000000", reason="Salah PIN",
+                              refund_method=Sale.RefundMethod.CASH)
+        self.assertEqual(status, "locked")
+        status, _ = void_sale(sale_id=self.sale.pk, user=self.cashier, pin="654321", reason="Coba lagi",
+                              refund_method=Sale.RefundMethod.CASH)
+        self.assertEqual(status, "locked")
+        self.cashier.refresh_from_db()
+        self.assertEqual(self.cashier.discount_pin_failed_attempts, 5)
+        self.assertEqual(Sale.objects.get(pk=self.sale.pk).status, Sale.Status.COMPLETED)
+
+    def test_void_mengembalikan_stok_dan_hpp_snapshot_mencatat_alasan_waktu_user_dan_metode(self):
+        apply_stock_movement(product_id=self.product.pk, movement_type=StockMovement.MovementType.INBOUND,
+            quantity=2, reason="Stok masuk setelah penjualan", user=self.cashier)
+        self.product.refresh_from_db()
+        self.product.average_cost = Decimal("5000.00")
+        self.product.save(update_fields=("average_cost",))
+
+        response = self.client.post(f"/kasir/riwayat/{self.sale.pk}/", {
+            "reason": "Salah input", "pin": "654321", "refund_method": Sale.RefundMethod.QRIS,
+        })
+        self.assertRedirects(response, f"/kasir/riwayat/{self.sale.pk}/")
+        self.sale.refresh_from_db()
+        self.product.refresh_from_db()
+        movement = StockMovement.objects.get(movement_type=StockMovement.MovementType.VOID)
+        self.assertEqual(self.sale.status, Sale.Status.VOID)
+        self.assertEqual(self.sale.void_reason, "Salah input")
+        self.assertIsNotNone(self.sale.voided_at)
+        self.assertEqual(self.sale.voided_by, self.cashier)
+        self.assertEqual(self.sale.void_approved_by, self.owner)
+        self.assertEqual(self.sale.refund_method, Sale.RefundMethod.QRIS)
+        self.assertEqual(self.product.stock, 7)
+        self.assertEqual(self.product.average_cost, Decimal("4857.14"))
+        self.assertEqual(movement.quantity, 1)
+        self.assertEqual(movement.reason, "Salah input")
+        self.assertEqual(movement.reference, f"void:{self.sale.number}")
+        self.assertEqual(Sale.objects.count(), 1)
+        self.assertTrue(ActivityLog.objects.filter(activity="kasir.transaksi.void", object_id=str(self.sale.pk)).exists())
+
+    def test_void_gagal_di_tengah_proses_merollback_status_stok_movement_dan_hpp(self):
+        self.product.refresh_from_db()
+        before_movements = StockMovement.objects.count()
+        with patch("core.services.apply_stock_movement", side_effect=RuntimeError("simulasi gagal")):
+            with self.assertRaises(RuntimeError):
+                void_sale(sale_id=self.sale.pk, user=self.cashier, pin="654321", reason="Uji rollback",
+                          refund_method=Sale.RefundMethod.CASH)
+        self.sale.refresh_from_db()
+        self.product.refresh_from_db()
+        self.cashier.refresh_from_db()
+        self.assertEqual(self.sale.status, Sale.Status.COMPLETED)
+        self.assertEqual(self.product.stock, 4)
+        self.assertEqual(self.product.average_cost, Decimal("4000.00"))
+        self.assertEqual(StockMovement.objects.count(), before_movements)
+        self.assertEqual(self.cashier.discount_pin_failed_attempts, 0)
+
+    def test_void_hanya_sebelum_sesi_ditutup_tidak_bisa_dua_kali_dan_dikeluarkan_dari_saldo_kas(self):
+        status, _ = void_sale(sale_id=self.sale.pk, user=self.cashier, pin="654321", reason="Refund tunai",
+                              refund_method=Sale.RefundMethod.CASH)
+        self.assertEqual(status, "ok")
+        before_movements = StockMovement.objects.count()
+        with self.assertRaises(ValidationError):
+            void_sale(sale_id=self.sale.pk, user=self.cashier, pin="654321", reason="Void ulang",
+                      refund_method=Sale.RefundMethod.CASH)
+        closed = close_cash_session(session_id=self.session.pk, physical_cash=Decimal("50000"), user=self.cashier)
+        self.assertEqual(closed.expected_balance, Decimal("50000.00"))
+        self.assertEqual(StockMovement.objects.count(), before_movements)
+
+    def test_sesi_tutup_mencegah_void_dan_pin_tidak_dikonsumsi(self):
+        close_cash_session(session_id=self.session.pk, physical_cash=Decimal("60000"), user=self.cashier)
+        with self.assertRaisesMessage(ValidationError, "selama sesi kasirnya masih terbuka"):
+            void_sale(sale_id=self.sale.pk, user=self.cashier, pin="000000", reason="Terlambat",
+                      refund_method=Sale.RefundMethod.CASH)
+        self.cashier.refresh_from_db()
+        self.assertEqual(self.cashier.discount_pin_failed_attempts, 0)
+        self.assertEqual(Sale.objects.get().status, Sale.Status.COMPLETED)
 
 
 class HalamanBerandaTests(TestCase):
