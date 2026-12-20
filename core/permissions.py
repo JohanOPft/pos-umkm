@@ -21,6 +21,8 @@ def role_required(*allowed_roles):
                 raise PermissionDenied("Anda tidak memiliki izin untuk membuka halaman ini.")
             return view_func(request, *args, **kwargs)
 
+        wrapped._pos_access_policy = allowed_roles
+
         return wrapped
 
     return decorator
@@ -38,5 +40,7 @@ def stock_in_required(view_func):
         if not request.user.can_stock_in:
             raise PermissionDenied("Akun ini tidak diizinkan melakukan stok masuk.")
         return view_func(request, *args, **kwargs)
+
+    wrapped._pos_access_policy = "stock_in"
 
     return wrapped

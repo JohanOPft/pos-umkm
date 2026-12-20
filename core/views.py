@@ -34,7 +34,10 @@ from core.templatetags.rupiah import format_rupiah, format_rupiah_input
 
 class RupiahDecimalField(forms.DecimalField):
     """Accept Indonesian grouping (20.000) and decimal comma (20.000,50)."""
-    default_error_messages = {"invalid": "Masukkan nominal yang valid, misalnya 20000 atau 20.000."}
+    default_error_messages = {
+        "invalid": "Masukkan nominal yang valid, misalnya 20000 atau 20.000.",
+        "min_value": "Nominal tidak boleh kurang dari %(limit_value)s.",
+    }
 
     def clean(self, value):
         if value is None or (isinstance(value, str) and not value.strip()):
@@ -85,10 +88,10 @@ class CategoryForm(forms.ModelForm):
 
 
 class ProductForm(forms.ModelForm):
-    purchase_price = forms.DecimalField(label="Harga beli", min_value=Decimal("0"), max_digits=14,
-                                        decimal_places=2, widget=forms.NumberInput(attrs={"class": "form-control", "step": "0.01"}))
-    selling_price = forms.DecimalField(label="Harga jual", min_value=Decimal("0"), max_digits=14,
-                                       decimal_places=2, widget=forms.NumberInput(attrs={"class": "form-control", "step": "0.01"}))
+    purchase_price = RupiahDecimalField(label="Harga beli", min_value=Decimal("0"), max_digits=14,
+                                        decimal_places=2, widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
+    selling_price = RupiahDecimalField(label="Harga jual", min_value=Decimal("0"), max_digits=14,
+                                       decimal_places=2, widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal"}))
 
     class Meta:
         model = Product
@@ -153,9 +156,9 @@ class StockInForm(forms.Form):
         label="Jumlah", min_value=1,
         widget=forms.NumberInput(attrs={"class": "form-control", "min": "1", "step": "1"}),
     )
-    unit_purchase_price = forms.DecimalField(
+    unit_purchase_price = RupiahDecimalField(
         label="Harga beli per unit", min_value=Decimal("0"), max_digits=14, decimal_places=2,
-        widget=forms.NumberInput(attrs={"class": "form-control", "min": "0", "step": "0.01", "id": "stock-in-price"}),
+        widget=forms.TextInput(attrs={"class": "form-control", "inputmode": "decimal", "id": "stock-in-price"}),
     )
     movement_date = forms.DateField(
         label="Tanggal", initial=timezone.localdate,

@@ -1,13 +1,15 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django import forms
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone as dt_timezone
 import uuid
+import re
 from io import BytesIO
 from openpyxl import load_workbook
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, transaction, connection, close_old_connections
 from unittest.mock import patch
-from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from core.audit import log_activity
@@ -65,6 +67,28 @@ class DiscountCalculationTests(SimpleTestCase):
         self.assertFalse(CashSessionOpenForm({"opening_balance": "dua"}).is_valid())
         self.assertFalse(CashSessionCloseForm({"physical_cash": "Rp100"}).is_valid())
         self.assertFalse(SpecialDiscountForm({"amount": "-1", "owner_pin": "123456"}).is_valid())
+
+    def test_semua_field_nominal_rupiah_menerima_format_dan_menolak_teks_atau_negatif_dalam_bahasa_indonesia(self):
+        from core.views import (ProductForm, StockInForm, CashEntryForm, DiscountSettingForm)
+        fields = [
+            ProductForm.base_fields["purchase_price"], ProductForm.base_fields["selling_price"],
+            StockInForm.base_fields["unit_purchase_price"],
+            CashSessionOpenForm.base_fields["opening_balance"],
+            CashSessionCloseForm.base_fields["physical_cash"],
+            CheckoutPaymentForm.base_fields["cash_amount"], CheckoutPaymentForm.base_fields["qris_amount"],
+            CashEntryForm.base_fields["amount"], DiscountSettingForm.base_fields["value"],
+            SpecialDiscountForm.base_fields["amount"],
+        ]
+        for field in fields:
+            with self.subTest(field=field.label):
+                self.assertEqual(field.clean("20.000"), Decimal("20000"))
+                self.assertEqual(field.clean("3500.00"), Decimal("3500.00"))
+                with self.assertRaises(forms.ValidationError) as invalid:
+                    field.clean("teks")
+                self.assertTrue(any("Masukkan" in message for message in invalid.exception.messages))
+                with self.assertRaises(forms.ValidationError) as negative:
+                    field.clean("-1")
+                self.assertTrue(any("Nominal" in message for message in negative.exception.messages))
 
     def test_potongan_persen_nominal_dan_batas_total_dibulatkan_setengah_ke_atas(self):
         self.assertEqual(calculate_discount_amount(Decimal("10000"), Discount.Kind.PERCENT, Decimal("12.5")), Decimal("1250"))
@@ -1987,6 +2011,59 @@ class LowStockFeatureTests(TestCase):
 
 @override_settings(ROOT_URLCONF="core.tests_urls")
 class RoleAccessTests(TestCase):
+    @override_settings(ROOT_URLCONF="config.urls")
+    def test_semua_url_terdaftar_memiliki_kebijakan_akses_dan_kasir_ditolak_di_url_pemilik(self):
+        from config.urls import urlpatterns
+        from django.urls import URLPattern
+        public_routes = {"masuk/", "keluar/"}
+        policy_routes = []
+        anon = Client()
+        for pattern in urlpatterns:
+            if not isinstance(pattern, URLPattern):
+                if pattern.pattern._route == "admin/":
+                    self.assertIsNotNone(pattern.urlconf_name)  # Django Admin's built-in staff gate.
+                    self.assertEqual(anon.get("/admin/").status_code, 302)
+                    continue
+                self.fail(f"URL baru belum diaudit: {pattern}")
+            route = pattern.pattern._route
+            view = pattern.callback
+            if route not in public_routes and not hasattr(view, "_pos_access_policy"):
+                self.fail(f"URL {route} belum memiliki aturan akses eksplisit")
+            if route in public_routes:
+                continue
+            variants = [("sales", "pdf")]
+            if "ekspor" in route:
+                variants = [(report, fmt) for report in ("sales", "profit", "best_sellers", "stock", "cash")
+                            for fmt in ("pdf", "xlsx")]
+            for report, file_format in variants:
+                concrete = route
+                replacements = {"int": "1", "slug": report, "str": file_format, "uuid": str(uuid.uuid4())}
+                for converter, replacement in replacements.items():
+                    concrete = re.sub(rf"<{converter}:[^>]+>", replacement, concrete)
+                policy_routes.append((route, "/" + concrete, view._pos_access_policy))
+
+        cashier = User.objects.create_user(username="kasir-audit-url", password="Pass-cashier-123!", role=User.Role.CASHIER)
+        self.client.force_login(cashier)
+        for route, path, policy in policy_routes:
+            with self.subTest(route=route, method="GET"):
+                anonymous_response = anon.get(path)
+                self.assertEqual(anonymous_response.status_code, 302)
+                self.assertIn("/masuk/", anonymous_response["Location"])
+                response = self.client.get(path)
+                if policy == frozenset({User.Role.OWNER}):
+                    self.assertEqual(response.status_code, 403)
+                elif policy == "stock_in":
+                    self.assertEqual(response.status_code, 403)
+            with self.subTest(route=route, method="POST"):
+                anonymous_response = anon.post(path, {})
+                self.assertEqual(anonymous_response.status_code, 302)
+                self.assertIn("/masuk/", anonymous_response["Location"])
+                response = self.client.post(path, {})
+                if policy == frozenset({User.Role.OWNER}):
+                    self.assertEqual(response.status_code, 403)
+                elif policy == "stock_in":
+                    self.assertEqual(response.status_code, 403)
+
     def test_kasir_ditolak_membuka_url_khusus_pemilik(self):
         cashier = User.objects.create_user(
             username="kasir", password="KataSandi-kasir-123!", role=User.Role.CASHIER
@@ -2010,10 +2087,7 @@ class RoleAccessTests(TestCase):
             username="kasir", password="KataSandi-kasir-123!", role=User.Role.CASHIER
         )
         self.client.force_login(cashier)
-
-        response = self.client.get("/kasir-dan-pemilik/")
-
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get("/kasir-dan-pemilik/").status_code, 200)
 
     def test_stok_masuk_menghormati_izin_kasir(self):
         cashier = User.objects.create_user(
@@ -2021,7 +2095,45 @@ class RoleAccessTests(TestCase):
             can_receive_stock=True,
         )
         self.client.force_login(cashier)
+        self.assertEqual(self.client.get("/stok-masuk/").status_code, 200)
 
-        response = self.client.get("/stok-masuk/")
 
-        self.assertEqual(response.status_code, 200)
+class MariaDBSaleConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def test_dua_koneksi_menjual_stok_terakhir_hanya_satu_berhasil(self):
+        if connection.vendor != "mysql":
+            self.skipTest("Tes konkurensi ini membutuhkan MariaDB/MySQL.")
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        owner = User.objects.create_user(username="owner-concurrency", password="Pass-owner-123!")
+        session = open_cash_session(opening_balance=Decimal("0"), user=owner)
+        category = Category.objects.create(name="Konkurensi")
+        product = Product.objects.create(sku="LAST-ONE", name="Stok terakhir", category=category,
+                                         selling_price=Decimal("1000.00"))
+        apply_stock_movement(product_id=product.pk, movement_type=StockMovement.MovementType.OPENING,
+                             quantity=1, reason="Stok terakhir untuk uji konkurensi", user=owner)
+        # Keep this case focused on the row lock in create_sale.
+        barrier = threading.Barrier(2)
+        def sell(key):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                return create_sale(cart={str(product.pk): 1}, cash_session_id=session.pk, cashier=owner,
+                                   cash_amount=Decimal("1000"), qris_amount=Decimal("0"),
+                                   idempotency_key=uuid.uuid4())
+            except Exception as exc:
+                return exc
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(sell, range(2)))
+        successes = [result for result in results if isinstance(result, tuple)]
+        failures = [result for result in results if isinstance(result, InsufficientStockError)]
+        self.assertEqual(len(successes), 1, results)
+        self.assertEqual(len(failures), 1, results)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 0)
+        self.assertEqual(Sale.objects.count(), 1)
